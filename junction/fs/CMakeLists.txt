@@ -1,6 +1,7 @@
 message(STATUS "Building junction filesystem")
 
 option(SHAOFS_CRASH_CONSISTENCY "Enable ShaOFS metadata journal" ON)
+set(SPDK_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/lib/caladan/spdk/include)
 
 find_library(DML_LIB   # 查找 libdml 静态库，避免运行时依赖 libdml.so
     NAMES libdml.a
@@ -57,7 +58,10 @@ target_compile_definitions(fs PRIVATE
   CRASH_CONSISTENCY=$<IF:$<BOOL:${SHAOFS_CRASH_CONSISTENCY}>,1,0>
 )
 
-target_include_directories(fs PRIVATE ${DML_INCLUDE_DIR})   # 添加头文件包含路径
+target_include_directories(fs PRIVATE
+  ${DML_INCLUDE_DIR}
+  ${SPDK_INCLUDE_DIR}
+)
 
 target_link_libraries(fs
   base

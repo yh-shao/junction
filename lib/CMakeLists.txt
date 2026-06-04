@@ -42,6 +42,14 @@ endif()
 
 set(ENV{ROOT_PATH} ${CALADAN_PATH})
 execute_process(
+  COMMAND make --no-print-directory -C ${CALADAN_PATH} ./spdk/isa-l/.libs/pkgconfig/libisal.pc
+  RESULT_VARIABLE CALADAN_ISAL_PC_RESULT
+)
+if(NOT CALADAN_ISAL_PC_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to generate Caladan bundled libisal pkg-config file")
+endif()
+
+execute_process(
   COMMAND make --no-print-directory -f ${CALADAN_PATH}/build/shared.mk print-RUNTIME_LIBS
   OUTPUT_VARIABLE CALADAN_RUNTIME_LIBS
   OUTPUT_STRIP_TRAILING_WHITESPACE
