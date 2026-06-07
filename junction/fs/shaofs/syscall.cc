@@ -8,6 +8,23 @@
 #include "blockCache.h"
 #include "extent.h"
 #include "junction/fs/file.h"
+#include <dirent.h>
+#include <cstddef>
+
+struct ShaoLinuxDirent64 {
+    ino64_t d_ino;
+    off64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+struct ShaoLinuxDirent {
+    unsigned long d_ino;
+    unsigned long d_off;
+    unsigned short d_reclen;
+    char d_name[1];
+};
 
 struct InodeLifecycle {
     spinlock_t lock;
@@ -385,6 +402,35 @@ int my_unlink(const char *pathname)
     return shaofs_unlink_inode(inum);
 }
 
+static bool is_dot_or_dotdot(const char* name)
+{
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+int my_rename(const char *oldpath, const char *newpath, bool replace)
+{
+    RuntimeFSBaseGuard g;
+
+    char old_name[NAMESIZ];
+    char new_name[NAMESIZ];
+    int old_parent = nameiparent(oldpath, old_name);
+    int new_parent = nameiparent(newpath, new_name);
+    if (old_parent == -1 || new_parent == -1) return -ENOENT;
+    if (old_name[0] == '\0' || new_name[0] == '\0') return -ENOENT;
+    if (is_dot_or_dotdot(old_name) || is_dot_or_dotdot(new_name)) return -EINVAL;
+
+    int src_inum = -1;
+    int replaced_inum = -1;
+    file_type_t src_type = UNKNOWN;
+    file_type_t replaced_type = UNKNOWN;
+    int ret = dir_replace_entry(old_parent, old_name, new_parent, new_name, replace, &src_inum, &src_type, &replaced_inum, &replaced_type);
+    if (ret != 0) return ret;
+
+    if (replaced_inum != -1 && replaced_inum != src_inum) return shaofs_unlink_inode(replaced_inum);
+
+    return 0;
+}
+
 off_t my_lseek(int inum, off_t offset, int whence, off_t old_off)
 {
     RuntimeFSBaseGuard g;
@@ -475,6 +521,129 @@ int my_newfstatat(const char *pathname, struct stat *statbuf)
 
     fill_stat_from_inode(&(*read_acc), inum, statbuf);
     return 0;
+}
+
+int my_access(const char *pathname, int mode)
+{
+    RuntimeFSBaseGuard g;
+
+    if (mode & ~(R_OK | W_OK | X_OK)) return -EINVAL;
+
+    int inum = namei(pathname);
+    if (inum == -1) return -ENOENT;
+
+    InodeHandle ih = ic_get_inode(inum);
+    if (unlikely(!ih)) return -ENOENT;
+
+    mode_t file_mode;
+    {
+        auto acc = ih.read_access();
+        if (!acc->used) return -ENOENT;
+        switch (acc->type)
+        {
+          case REGULAR:   file_mode = S_IFREG | 0644; break;
+          case DIRECTORY: file_mode = S_IFDIR | 0755; break;
+          case SYMLINK:   file_mode = S_IFLNK | 0777; break;
+          default:        file_mode = S_IFREG | 0644; break;
+        }
+    }
+
+    if (mode == F_OK) return 0;
+
+    if ((mode & R_OK) && !(file_mode & S_IRUSR)) return -EACCES;
+    if ((mode & W_OK) && !(file_mode & S_IWUSR)) return -EACCES;
+    if ((mode & X_OK) && !(file_mode & S_IXUSR)) return -EACCES;
+    return 0;
+}
+
+static unsigned char shaofs_dtype(file_type_t type)
+{
+    switch (type)
+    {
+      case REGULAR:   return DT_REG;
+      case DIRECTORY: return DT_DIR;
+      case SYMLINK:   return DT_LNK;
+      default:        return DT_UNKNOWN;
+    }
+}
+
+static size_t shaofs_align_up(size_t val, size_t align)
+{
+    return (val + align - 1) / align * align;
+}
+
+static size_t shaofs_dirent_reclen(const Dirent& entry, bool is64)
+{
+    size_t name_len = strnlen(entry.name, NAMESIZ);
+    if (is64) return shaofs_align_up(sizeof(ShaoLinuxDirent64) + name_len + 1, alignof(ShaoLinuxDirent64));
+    return shaofs_align_up(sizeof(ShaoLinuxDirent) + name_len + 1, alignof(ShaoLinuxDirent));
+}
+
+static void shaofs_fill_dirent(void* out, const Dirent& entry, off_t next_off, size_t reclen, bool is64)
+{
+    size_t name_len = strnlen(entry.name, NAMESIZ);
+    memset(out, 0, reclen);
+    if (is64)
+    {
+        ShaoLinuxDirent64* dent = static_cast<ShaoLinuxDirent64*>(out);
+        dent->d_ino = entry.inum;
+        dent->d_off = next_off;
+        dent->d_reclen = reclen;
+        dent->d_type = shaofs_dtype(entry.filetype);
+        memcpy(dent->d_name, entry.name, name_len);
+        dent->d_name[name_len] = '\0';
+        return;
+    }
+
+    ShaoLinuxDirent* dent = static_cast<ShaoLinuxDirent*>(out);
+    dent->d_ino = entry.inum;
+    dent->d_off = next_off;
+    dent->d_reclen = reclen;
+    memcpy(dent->d_name, entry.name, name_len);
+    dent->d_name[name_len] = '\0';
+    static_cast<unsigned char*>(out)[reclen - 1] = shaofs_dtype(entry.filetype);
+}
+
+long my_getdents(int inum, void *dirp, unsigned int count, off_t *off, bool is64)
+{
+    RuntimeFSBaseGuard g;
+
+    if (!dirp || !off) return -EFAULT;
+    if (*off < 0) return -EINVAL;
+
+    char* out = static_cast<char*>(dirp);
+    size_t used = 0;
+    off_t slot = *off;
+
+    while (true)
+    {
+        Dirent entry;
+        ssize_t n = dir_read_dirents(inum, &entry, slot * static_cast<off_t>(sizeof(Dirent)), sizeof(entry));
+        if (n < 0) return used ? static_cast<long>(used) : n;
+        if (n == 0) break;
+        if (n != static_cast<ssize_t>(sizeof(entry))) break;
+
+        if (dirent_is_empty(&entry))
+        {
+            slot++;
+            continue;
+        }
+
+        entry.name[NAMESIZ - 1] = '\0';
+        size_t reclen = shaofs_dirent_reclen(entry, is64);
+        if (reclen > count - used)
+        {
+            if (used == 0) return -EINVAL;
+            break;
+        }
+
+        shaofs_fill_dirent(out + used, entry, slot + 1, reclen, is64);
+        used += reclen;
+        slot++;
+    }
+
+    *off = slot;
+    return static_cast<long>(used);
 }
 
 struct FsyncSnapshot {

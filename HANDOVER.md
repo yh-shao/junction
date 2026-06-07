@@ -25,15 +25,17 @@ shaoFS 是一个构建在 **Junction LibOS + Caladan uthread runtime** 之上的
 | **I/O 抢占** | ShaoFS 可选开启 `IO_PREEMPT`：IOKernel 观察 Runtime SPDK completion queue，发现 I/O 完成后向对应 kthread/core 发送 yield/UIPI，使 Runtime 优先执行 storage softirq 和刚完成 I/O 的 uthread |
 | **Crash consistency** | shaoFS 可选开启 `CRASH_CONSISTENCY`：metadata-only redo journal，journal 区位于盘尾，异常退出后执行 committed transaction replay 和 dirty mount repair |
 | **硬件加速** | Intel DSA/DML（运行时硬件路径可选，当前代码通过 `dsa_init()` 初始化；硬件不可用时回退到 CPU memcpy。构建期目前要求能找到静态 `libdml.a` 和 `dml/dml.h`） |
-| **Direct user-buffer DMA** | `O_DIRECT` 路径在严格对齐约束下可直接使用用户 buffer 作为 SPDK NVMe payload，避免 SPDK bounce buffer 与 user buffer 之间的 memcpy |
+| **Direct user-buffer DMA** | `O_DIRECT` 路径在严格对齐约束下可直接使用用户 buffer 作为 SPDK NVMe payload，避免 SPDK bounce buffer 与 user buffer 之间的 memcpy；非 `O_DIRECT` buffered read 不允许把盘上数据 DMA 到用户 buffer |
 | **显式 batch read** | shaoFS direct `readv/preadv` 可把多个 iovec 聚合为 `storage_read_aligned_batch()`，一次提交多个 NVMe read 后只 park 当前 uthread 一次；当前不包含透明底层 doorbell batching |
+| **多盘管理** | ShaoFS v2 disk table + Caladan multi-device storage API；默认 `mkfs.sh` 格式化 3 块盘，默认 Junction/Caladan 配置未写 `storage_pci_addrs` 时自动 attach 所有 SPDK 可见 NVMe |
+| **简化 mmap** | ShaoFS regular file 支持只读 eager-copy snapshot `mmap()`，用于未修改 LevelDB table file read；不支持 writable/shared writeback/完整 POSIX mmap 语义 |
 | **构建系统** | CMake + Make，封装脚本 `scripts/build.sh` |
 | **磁盘格式化** | 自定义 mkfs 工具（`/home/syh/mkfs/mkfs.sh`） |
 
-### 1.4 2026-06-02 当前交接快照
+### 1.4 2026-06-02 历史交接快照
 
 - 当前阶段：ShaoFS 的 Filebench 导向机制优化、debug 清理和四项 Filebench 自动化对比已经完成一轮。核心目标已经从“跑通”推进到“在 fileserver/webserver/varmail/webproxy 四项中对 ext4 形成稳定领先”的状态。
-- 当前 `build/CMakeCache.txt` 中 `SHAOFS_IO_PREEMPT=ON`、`SHAOFS_CRASH_CONSISTENCY=ON`。CMake 默认值仍分别是 `IO_PREEMPT=OFF`、`CRASH_CONSISTENCY=ON`，正式实验前必须显式记录 cache 状态。
+- 2026-06-02 当时 `build/CMakeCache.txt` 中 `SHAOFS_IO_PREEMPT=ON`、`SHAOFS_CRASH_CONSISTENCY=ON`。CMake 默认值仍分别是 `IO_PREEMPT=OFF`、`CRASH_CONSISTENCY=ON`，正式实验前必须显式记录 cache 状态；当前 cache 状态以 `1.6` 为准。
 - 当前 shaoFS 的关键机制包括：metadata-only redo journal、batched metadata group commit、异步 home-block checkpoint、data block 后台 writeback、fsync dirty-range 快路径、EOF append 预分配/batch copy、目录内存索引、simple extent tree。
 - 最新一次四项 Filebench 自动化结果位于 `junction/fs/mytest/scripts/results/filebench_compare_20260528_130532`，8 个子测试退出码均为 0。ShaoFS 相对 ext4 的 ops/s：fileserver +14.6%、webserver +55.9%、varmail +36.6%、webproxy +148.6%。详见 `8.10`。
 - 当前新增的统一脚本为 `junction/fs/mytest/scripts/run_filebench_compare.sh`：参数 `0` 只测 shaoFS，`1` 只测 ext4，`2` 先测 shaoFS 后测 ext4，默认 `2`。
@@ -43,6 +45,22 @@ shaoFS 是一个构建在 **Junction LibOS + Caladan uthread runtime** 之上的
 - 本轮 cleanup 已删除探索阶段临时接口 `storage_read2/storage_write2`、回退 `test_storage_iops.c` 到原始写 IOPS 测试，并移除早期 `test_storage_randread_iops` 探索测试及其生成物。保留的 storage async API 是最终 raw benchmark 所需，不属于 debug 代码。
 - 2026-06-01/02 已完成 `numjobs=256` 的 ShaoFS/ext4 4KB random read `O_DIRECT` 对比。ShaoFS 通过 `runtime_kthreads` 控 core，ext4 通过 `taskset` 控 Linux CPU affinity。当前近满写入/全盘已写状态下 raw 上限约 583K IOPS；ShaoFS 1 core 即达到约 583K，ext4 约需 4 cores 达到同水平。详见 `8.12`。
 - 最近一次裸盘状态复现实验结束后，目标盘 PCI `0000:5b:00.0` 已恢复到 Linux `nvme` 驱动，`/dev/nvme2n1` 当前没有文件系统签名，并且已经被 SPDK 顺序写满过。继续跑 ShaoFS 前需要重新执行 `/home/syh/mkfs/mkfs.sh`；继续跑 ext4 前需要重新 `mkfs.ext4`/挂载。不要假设盘仍保留上一轮 ShaoFS 或 ext4 数据。
+
+### 1.5 2026-06-03 历史交接快照
+
+- 本轮主要价值在于把大函数拆成更清楚的顶层流程，并封装重复的 direct/cached write、fsync、journal recovery 和 block flush 机制。
+- 主要重构点：`syscall.cc` 中 `my_open()` / `my_mkdir()` / `my_fsync()` 拆分为命名 helper；`file.cc` 中 cached write 参数改为 `CachedWriteOp`，append/EOF extension 和 direct write helper 统一；`blockCache.cc` 中 `bc_flush_blocks_contiguous()` 改为显式 `CachedFlushRun`；`journal.cc` 中 repair buffer 改为 `CFreeBuffer<T>`，recovery slot classification/replay/repair 拆分为独立 helper。
+
+### 1.6 2026-06-06 当前交接快照
+
+- ShaoFS 当前已支持 1/2/3 块 NVMe 的多盘管理。磁盘格式为 v2：primary superblock 内含 `ShaoFSDiskEntry disks[SHAOFS_MAX_DISKS]`，secondary disk LBA0 写 `ShaoFSDiskHeader`；运行时由 `storage_volume.cc` 根据 superblock 的 PCI 地址把 formatted disk id 映射到 Caladan runtime dev id，因此不依赖 SPDK probe 顺序。
+- 默认行为已经改变：`/home/syh/mkfs/mkfs.sh` 不带参数时默认格式化 `0000:5b:00.0 0000:5a:00.0 0000:b9:00.0` 三块盘；`build/junction/caladan_test.config` 当前没有 `storage_pci_addrs` 行，Caladan `cfg_storage_pci_addrs` 默认空字符串，表示 auto attach 所有 SPDK 可见 NVMe。
+- mkfs 与 `junction_run` 对 ShaoFS 的预期必须匹配：runtime 至少要 attach mkfs superblock 中记录的所有盘；做 1 盘或 2 盘实验时，应同时给 `mkfs.sh` 和 Caladan config 显式写同一组 PCI 地址，避免 auto attach 读到其他盘上残留的 ShaoFS v2 primary superblock。
+- 多盘性能实验和复现步骤已整理到 `reports/scale.md`。核心结论：512 threads、4KB `O_DIRECT` random read 下，ShaoFS 1/2/3 盘的稳定上限约为 582K / 1.159M / 1.699M IOPS；ext4 RAID0 需要更多 Linux CPU 才接近相同硬件上限。
+- 2026-06-05 已实现 ShaoFS `rename`/`renameat`/`renameat2(RENAME_NOREPLACE)`、`access`/`faccessat`/`faccessat2`、`getdents`/`getdents64`，并通过 `test_shaofs_rename_access_readdir.c` 和 LevelDB smoke 验证；`rmdir`/`unlinkat(..., AT_REMOVEDIR)` 仍未接入 ShaoFS 专用路径。
+- 2026-06-06 已实现 ShaoFS regular file 只读 eager-copy `mmap()`，使未修改 LevelDB 可以在 Junction/ShaoFS 上运行；`/home/syh/patch/levelDB_changes.patch` 当前为空，`/home/syh/scripts/toggle_levelDB.sh apply` 会重建未修改 LevelDB。
+- 2026-06-06 已完成 YCSB-cpp + unmodified LevelDB 的 Junction/ShaoFS 验证，详细结果见 `test.md`。Workload A 100000-record full rerun日志为 `/tmp/ycsb_final_rerun_20260606_023919`，load `42100 ops/sec`，run `27890.8 ops/sec`。
+- 当前 `build/CMakeCache.txt` 实测为 `SHAOFS_IO_PREEMPT:BOOL=OFF`、`SHAOFS_CRASH_CONSISTENCY:BOOL=ON`；`build/junction/caladan_test.config` 为 `runtime_kthreads 1`、`runtime_spinning_kthreads 0`、`runtime_guaranteed_kthreads 0`、`runtime_quantum_us 100`、`enable_storage 1`，且没有 `storage_pci_addrs` 行。
 
 ---
 
@@ -58,7 +76,7 @@ Junction 拦截 syscall → usys_write() [junction/fs/file.cc]
     │
     ├─ 检查 f->get_inode()->get_mode() == SHAOFS ?
     │   ├─ YES → 提取 direct = f->get_flags() & kFlagDirect
-    │   │        调用 my_write(inum, buf, &offset, len, direct) [shaofs/syscall.cc]
+    │   │        调用 my_write(inum, buf, &offset, len, direct, append) [shaofs/syscall.cc]
     │   │            │
     │   │            ├─ direct=false → file_write() [shaofs/file.cc]
     │   │            │   ├─ ic_get_inode(inum)           → Inode Cache 获取 inode
@@ -75,12 +93,12 @@ Junction 拦截 syscall → usys_write() [junction/fs/file.cc]
     │   │            │   ├─ memcpy(block, user_buf)      → 数据写入缓存
     │   │            │   └─ mark_dirty()                 → 标记脏页（延迟写回）
     │   │            │
-    │   │            └─ direct=true → file_write_direct() [shaofs/file.cc]
+    │   │            └─ direct=true → file_write_direct() / file_write_direct_append() [shaofs/file.cc]
     │   │                ├─ 校验 user buffer/offset/length 是否满足 DMA 合约
     │   │                ├─ storage_prepare_user_dma()    → mlock + spdk_mem_register + vtophys 验证
     │   │                ├─ inode_bmap_locked(allocate=true) → 同上
     │   │                ├─ storage_write_user_dma()      → 绕过 Block Cache，user buffer 直接作为 SPDK payload
-    │   │                └─ 更新 file_size
+    │   │                └─ 更新 file_size；O_APPEND 时在 inode 写锁内读取 EOF 并写入
     │   │
     │   └─ NO → 走 Junction 原生 VFS 路径（linuxfs/memfs/procfs）
     │
@@ -93,7 +111,7 @@ Junction 拦截 syscall → usys_write() [junction/fs/file.cc]
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                    Dentry Cache                          │
-│  16384 entries, 16 shards                               │
+│  16384 entries, 256 shards                              │
 │  Key: (parent_inum, filename) → Value: (inum, type)     │
 │  Policy: LRU, write-through (不负责写回磁盘)             │
 │  Backend: dir_lookup() 从磁盘读取目录项                   │
@@ -102,7 +120,7 @@ Junction 拦截 syscall → usys_write() [junction/fs/file.cc]
                       ▼
 ┌─────────────────────────────────────────────────────────┐
 │                    Inode Cache                            │
-│  8192 entries, 16 shards                                │
+│  8192 entries, 256 shards                               │
 │  Key: inum (int) → Value: MInode (extends DInode)        │
 │  Policy: LRU, write-back                                │
 │  Backend: 通过 Block Cache 读写 inode table blocks        │
@@ -121,18 +139,28 @@ Junction 拦截 syscall → usys_write() [junction/fs/file.cc]
 
 ### 2.3 磁盘布局
 
+当前磁盘格式是 ShaoFS v2，兼容旧 v1 单盘格式。v2 仍向上层暴露一个连续的 virtual LBA 空间，但 data group 可以分布在多个物理盘上。
+
 ```
-Block 0:          SuperBlock (4KB)
-Block 1:          Inode Bitmap (1 block, tracks 32768 inodes)
-Block 2-2049:     Inode Table (2048 blocks, 16 inodes/block × 256B)
-Block 2050-34817: Indirect Extent Blocks (1 block per inode, 32768 blocks)
-Block 34818-N:    Group Descriptor Table (GDT)
-Block N+1...J-1:  Data Groups (repeating: 1 bitmap block + 32768 data blocks)
-Block J...end:    Journal Area (default 4096 blocks, 16MB, placed at disk tail)
-                  J = sb.journal_blockstart
+Virtual Block 0:          Primary SuperBlock (4KB, 只在 disk0 LBA0 写完整 superblock)
+Virtual Block 1:          Inode Bitmap (1 block, tracks 32768 inodes)
+Virtual Block 2-2049:     Inode Table (2048 blocks, 16 inodes/block × 256B)
+Virtual Block 2050-34817: Indirect Extent Blocks (1 block per inode, 32768 blocks)
+Virtual Block 34818-N:    Group Descriptor Table (GDT, 当前放在 disk0)
+Virtual Block N+1...J-1:  Data Groups (每组: 1 bitmap block + 32768 data blocks)
+Virtual Block J...end:    Journal Area (default 4096 blocks, 16MB, 当前映射到 disk0 盘尾)
+                          J = sb.journal_blockstart
 ```
 
-mkfs 侧实现位于 `/home/syh/mkfs/fs.h` 和 `/home/syh/mkfs/mkfs.c`。当前 `DEFAULT_JOURNAL_BLOCKS=4096`，`build_superblock()` 会把 `journal_blockstart` 设置为 `total_blocknum - journal_blocknum`，再只用 journal 之前的空间计算 data group 数。`init_data_groups()` 会清空 journal 区。
+v2 多盘规则：
+
+- `SuperBlock::format_version == SHAOFS_FORMAT_VERSION`，当前值为 2；`disk_count` 记录格式化时的盘数，最大 `SHAOFS_MAX_DISKS=8`。
+- `SuperBlock::disks[]` 记录每块盘的 formatted disk id、PCI 地址、本地容量、本地 data group 起点、全局 group range 和 journal 本地起点。
+- disk0 的 LBA0 是完整 `SuperBlock`；disk1+ 的 LBA0 写 `ShaoFSDiskHeader`，用于校验 magic/version/uuid/disk_id/disk_count/local_blocknum。
+- 所有 metadata（superblock、imap、inode table、indirect extent blocks、GDT）和 journal 当前都在 disk0；真正跨盘扩展的是 data group 区。`alloc_block()` 分配的是 virtual LBA，后续由 `storage_volume.cc` 映射到具体 disk/local LBA。
+- 各盘 data group 以连续 group range 划分，而不是按单个 block 做 RAID0 striping。4KB random read 能均匀打到多盘，依赖文件准备阶段分配了足够多的 extent/group，使随机访问覆盖到多个 group range；不是每个相邻块必然轮转到不同盘。
+
+mkfs 侧实现位于 `/home/syh/mkfs/fs.h`、`/home/syh/mkfs/mkfs.c` 和 `/home/syh/mkfs/mkfs.sh`。当前 `DEFAULT_JOURNAL_BLOCKS=4096`；单盘格式下 `total_blocknum=devices[0].block_num`，journal 位于 disk0 盘尾；多盘格式下 `journal_blockstart = group_blockstart + group_num * TOTALBLOCKS_PERGROUP`，再把这段 virtual journal 映射到 disk0 的 `journal_local_start`。`init_data_groups()` 会清空所有盘的数据组 bitmap，并清空 disk0 journal 区。
 
 shaoFS journal 区内部约定：
 
@@ -149,7 +177,17 @@ sb.journal_blockstart + journal_blocknum-1:
 
 当前 `kMaxJournalEntries=64`、`kJournalSlotBlocks=66`、`kMaxJournalSlots=32`。可用 slot 数由 `journal_slot_capacity()` 根据 journal 区大小计算，并保留最后一个 journal block 作为 mount dirty marker。恢复时 `journal_recover()` 会扫描所有 slot，校验 header/entry/image checksum，按 transaction `seq` 排序 replay committed slot，然后再根据 dirty marker 决定是否执行 dirty repair。
 
-### 2.4 I/O completion driven preemption 路径
+### 2.4 多盘运行时映射与 SPDK attach 机制
+
+多盘相关代码分为三层：
+
+1. mkfs 层：`/home/syh/mkfs/mkfs.sh` 负责把指定 PCI 地址交还 Linux 内核、找到 `/dev/nvme*n1`、调用 `/home/syh/mkfs/mkfs` 写 v2 superblock/disk header，再用 `PCI_ALLOWED=... /home/syh/spdk/scripts/setup.sh` 重新绑定到 SPDK。无参数默认三盘：`0000:5b:00.0`、`0000:5a:00.0`、`0000:b9:00.0`。
+2. Caladan storage 层：`lib/caladan/runtime/cfg.c` 支持可选配置项 `storage_pci_addrs`。如果配置为空，`storage_parse_pci_addrs()` 进入 auto mode，`probe_cb()` attach 所有 SPDK probe 到的 NVMe，最多 `STORAGE_MAX_DEVS=8`；如果配置非空，则只 attach 指定 PCI 列表，并按列表顺序给 runtime dev id。`runtime/storage.c` 提供 `storage_*_dev()`、`DMA_*_dev()`、`storage_dev_count()`、`storage_dev_pci_addr()` 等多设备 API。
+3. ShaoFS volume 层：`shaofs_read_primary_superblock()` 会扫描所有 runtime dev 的 LBA0，优先选择 v2 primary superblock，并记录 primary runtime dev id。`shaofs_volume_init_from_superblock()` 读取 superblock disk table，按 PCI 地址建立 `g_volume.runtime_dev_id[formatted_disk_id]`，所以 SPDK attach 顺序和 mkfs disk 顺序可以不同。后续所有 BlockCache、journal、inode/GDT、direct read/write 都通过 `shaofs_storage_*()` wrapper 先做 virtual LBA → formatted disk/local LBA → runtime dev/native LBA 转换。
+
+关键边界：mkfs 和 runtime attach 的盘集合必须一致或至少 runtime 包含 mkfs 记录的所有盘。缺少任何 formatted disk 会在 `shaofs_volume_init_from_superblock()` 阶段失败；多 attach 出来的盘一般不会被使用，但如果额外盘残留另一个 ShaoFS v2 primary superblock，auto scan 仍存在选错 volume 的风险。因此正式 1/2/3 盘实验建议显式写 `storage_pci_addrs`，并与 `mkfs.sh` 参数完全一致。
+
+### 2.5 I/O completion driven preemption 路径
 
 当前 `IO_PREEMPT` 机制跨越 shaoFS、Caladan Runtime 和 IOKernel：
 
@@ -223,6 +261,9 @@ junction/fs/shaofs/                    ← 我们的项目代码
 │   ├── hashmap.h                      ← IntrusiveCacheMap (侵入式哈希表)
 │   └── objpool.h                      ← ObjectPool (固定大小对象池)
 │
+├── storage_volume.h/cc                ← ShaoFS virtual LBA 到多盘 runtime dev/local LBA 映射
+│                                        扫描 primary superblock，按 PCI 地址建立 formatted disk id → runtime dev id
+│                                        封装 shaofs_storage_* / shaofs_dma_* / direct aligned I/O wrappers
 ├── blockCache.h/cc                    ← NVMeSSD backend (DMA_read/write_block)
 │                                        bc_get_handle, bc_flush_block, bc_invalidate_block, bc_flush_all
 │                                        CRASH_CONSISTENCY=1 时 metadata block 写回走 journal
@@ -252,13 +293,11 @@ junction/fs/shaofs/                    ← 我们的项目代码
 │                                        SpinGuardNP, kguard, atomic_read/write/inc/dec
 ├── dsa.h/cc                           ← Intel DSA/DML 初始化、direction-aware 异步 copy/copyv，
 │                                        硬件不可用或策略不满足时回退 CPU memcpy
-├── journal.h/cc                       ← metadata-only redo journal + dirty mount repair
-│                                        sync commit API + batched group commit + async home-block checkpoint + recovery scan
-│                                        journal_init/recover/mark_dirty/mark_clean,
-│                                        journal_write_metadata, journal_commit_single,
-│                                        journal_build_metadata_map
-├── OPTIMIZATION_REPORT.md             ← 优化报告
-└── IOPS_BENCHMARK_REPORT.md           ← IOPS 测试报告
+└── journal.h/cc                       ← metadata-only redo journal + dirty mount repair
+                                         sync commit API + batched group commit + async home-block checkpoint + recovery scan
+                                         journal_init/recover/mark_dirty/mark_clean,
+                                         journal_write_metadata, journal_commit_single,
+                                         journal_build_metadata_map
 ```
 
 ### 3.2 VFS 集成层（Junction 侧）
@@ -731,13 +770,22 @@ dir_delete_entry()→ DirWriteGuard (rwmutex_wrlock)
 
 当前代码还为每个目录 inode 增加了内存态 `DirIndex`。第一次 `dir_add_entry()` 或需要写入目录时会在持有目录写锁的情况下扫描目录块，构建 hash bucket、free slot 链表和 live child 计数；之后 `dir_lookup()` 命中已存在索引时可以直接按文件名 hash 查找，不再线性扫描目录文件。`dir_add_entry()` 优先复用 free slot，否则追加到目录尾部；`dir_delete_entry()` 将目录项写成空 slot，并把对应 `DirIndexNode` 放回 free slot 链表。该索引不写入磁盘，inode eviction/destruction 时通过 `MInode::drop_dir_index()` 释放。
 
+`DirIndex` 与 `dentryCache` 有交叉但不是同一个东西：
+
+- `dentryCache` 是全局 sharded LRU，key 为 `(parent_inum, name)`，value 为 `(inum, type)`；`namei()` 每解析一级路径都会先查它，miss 后由 `DentryBackend::read()` 调用 `dir_lookup()`。
+- `DirIndex` 是某一个目录 inode 内部的运行时索引，除了 `(name -> inum/type)`，还保存目录项 `offset`、`free_slots` 和 `live_children`。这些字段用于目录文件内部管理，`dentryCache` 无法替代。
+- 因此当前调用层次是：`namei()` → `dentryCache` → miss 时 `dir_lookup()` → 已建 `DirIndex` 则 hash 查找，否则扫描目录文件。
+- 若要简化架构，可以评估弱化或删除 `dentryCache`，让 `namei()` 直接依赖 `dir_lookup()`/`DirIndex`；但不能简单删除 `DirIndex`，因为它承担 free slot 复用和 `dir_is_empty()` 快路径。
+
+内存风险：`DirIndexNode` 在当前 x86_64 布局约 `296B`，`DirIndexChunk` 固定包含 512 个 node，约 `148KB`。因此一个很小的目录只要触发 `dir_ensure_index_locked()`，最低也会分配约 148KB 的节点 chunk。少量热点目录可接受，但如果大量小目录都发生 add/delete，会有明显内存放大。后续优化方向是小目录延迟建索引、降低 chunk size，或超过目录项阈值后再建完整 hash index。
+
 ### 5.8 I/O completion driven preemption（`IO_PREEMPT`）
 
 **设计目标**：降低“SPDK I/O 已完成但 Runtime 正在执行 CPU-bound uthread，导致 completion 无人处理”的延迟。该机制特别适合少量 kthread 上混合运行 I/O uthread 和长时间计算 uthread 的实验场景。
 
 **开关与共享状态**：
 
-- CMake option：`SHAOFS_IO_PREEMPT`，定义在 `junction/CMakeLists.txt`。默认 OFF；当前 `build/CMakeCache.txt` 中为 ON。
+- CMake option：`SHAOFS_IO_PREEMPT`，定义在 `junction/CMakeLists.txt`。默认 OFF；当前 `build/CMakeCache.txt` 中为 OFF。
 - 编译宏：`IO_PREEMPT`，默认在 `junction/fs/shaofs/fs.h` 中为 0。
 - Runtime/IOKernel 共享字段：`runtime_info->spdk_uipi`，定义在 `lib/caladan/inc/iokernel/control.h`。
 - shaoFS `init_meta()` 在 `IO_PREEMPT=1` 时设置 `spdk_uipi=1`；`final_flush()` 清零。
@@ -992,7 +1040,21 @@ return -1;
 
 这表示分配器会按 `INODENUM` 全范围环形扫描 inode bitmap，可以越过 8192 cache capacity。`ic_alloc_inode()` 获取 inode cache entry 失败时会释放刚分配的 inum，避免 bitmap 泄漏。
 
-### 5.12 Caladan/Junction syscall 包装与拦截机制
+### 5.12 ShaoFS read-only mmap 兼容路径
+
+当前 `junction/fs/file.cc::File::MMap()` 对 ShaoFS regular file 提供了一个故意简化的 mmap 实现，主要目标是让未修改 LevelDB 可以通过 `mmap(PROT_READ, MAP_SHARED)` 读取 table file。
+
+实现流程：
+
+1. 只接受 `ino_->get_mode() == SHAOFS` 且 `FileType::kNormal` 的 regular file。
+2. 要求 fd 可读、`off` 非负且 page-aligned，拒绝 `PROT_WRITE` / `PROT_EXEC`，拒绝 `MAP_ANONYMOUS`。
+3. 使用 `KernelMMap(addr, length, PROT_READ | PROT_WRITE, flags & ~MAP_SHARED)` 在 Junction 选择的地址处申请匿名内存；如果内核返回地址不是 `addr`，立即 `KernelMUnmap()` 并返回 `EEXIST`。
+4. 用 ShaoFS cached `file_read()` 把文件内容 eager copy 到映射内存；读到 EOF 后剩余匿名页保持零填充。
+5. 最后用 `KernelMProtect()` 设置成用户请求的最终 protection。
+
+这不是完整 POSIX mmap：没有 lazy page fault、没有 shared writeback、没有 writable mmap、没有 `msync()` 语义，也没有 truncate 后 SIGBUS 语义。它是面向 LevelDB read-only table mmap 的 snapshot 兼容层。回归测试为 `junction/fs/mytest/test_shaofs_mmap.c`，已覆盖常规读回、page offset、EOF zero-fill、unaligned offset failure、writable mmap rejection、`munmap()` 后普通 read 一致性。
+
+### 5.13 Caladan/Junction syscall 包装与拦截机制
 
 这个项目里必须区分三类 syscall：
 
@@ -1058,7 +1120,7 @@ cmake -S . -B build -DSHAOFS_IO_PREEMPT=OFF
 cmake --build build --target junction_run -- -j$(nproc)
 ```
 
-注意：CMake option 默认值是 OFF；当前会话结束时 `build/CMakeCache.txt` 中为 `SHAOFS_IO_PREEMPT:BOOL=ON`。
+注意：CMake option 默认值是 OFF；当前会话结束时 `build/CMakeCache.txt` 中为 `SHAOFS_IO_PREEMPT:BOOL=OFF`。
 
 启用/关闭 shaoFS crash consistency：
 
@@ -1079,8 +1141,16 @@ cmake --build build --target junction_run -- -j$(nproc)
 ```bash
 # 必须先 kill iokernel（它持有 NVMe 设备）
 sudo pkill -9 iokerneld
+
+# 默认格式化当前三盘集合：0000:5b:00.0 0000:5a:00.0 0000:b9:00.0
 sudo bash /home/syh/mkfs/mkfs.sh
+
+# 单盘/双盘实验必须显式指定，并让 junction_run 使用匹配的 storage_pci_addrs
+sudo bash /home/syh/mkfs/mkfs.sh 0000:5b:00.0
+sudo bash /home/syh/mkfs/mkfs.sh 0000:5b:00.0 0000:5a:00.0
 ```
+
+`mkfs.sh` 会先执行 `/home/syh/spdk/scripts/setup.sh reset`，通过 sysfs 动态查找 PCI 地址对应的 Linux `/dev/nvme*n1`，调用 `/home/syh/mkfs/mkfs` 写盘，最后用 `PCI_ALLOWED=<同一组PCI>` 重新绑定到 SPDK。当前默认三盘映射在最近实验中记录为：`0000:5b:00.0 -> /dev/nvme2n1`、`0000:5a:00.0 -> /dev/nvme3n1`、`0000:b9:00.0 -> /dev/nvme1n1`，但 Linux 设备名可能随绑定顺序变化，脚本会动态查找，不要在 ShaoFS mkfs 流程中硬编码 `/dev/nvme*`。
 
 ### 6.3 启动 IOKernel + 运行测试
 
@@ -1095,6 +1165,10 @@ sudo timeout 30s ./junction_run caladan_test.config -- mytest/<program> [args]
 
 # 编译测试程序
 gcc -O2 junction/fs/mytest/<source.c> -o build/junction/mytest/<binary> -lpthread
+
+# caladan_test.config 当前没有 storage_pci_addrs 行，表示 auto attach 所有 SPDK 可见 NVMe。
+# 控制盘数实验时请使用单独 config，例如：
+# storage_pci_addrs 0000:5b:00.0,0000:5a:00.0
 
 # 结束后清理
 sudo pkill -9 iokerneld
@@ -1917,10 +1991,12 @@ Caladan 的 `spin_lock()` 只是 raw busy-wait，不会自动禁止 uthread 抢�
 - **O_DIRECT user-buffer DMA**：满足 4KB 对齐请求合约且底层覆盖 2MB 注册成功时绕过 Block Cache，直接用用户 buffer 作为 SPDK NVMe read/write payload；不满足时返回错误
 - **Direct `readv/preadv` 显式批量读**：shaoFS O_DIRECT fd 的 `readv/preadv` 会聚合多个整块 iovec，通过 `storage_read_aligned_batch()` 一次提交多个 NVMe read 并只 park 一次；普通 `pread/read` 不透明合并
 - **O_TRUNC**：`truncate_inode()` 释放所有数据块并重置 file_size
-- **O_APPEND**：shaoFS buffered write 路径已把 append 语义下推到 `my_write(..., append=true)` / `file_write_append()`，在 inode 写锁内读取 EOF 并写入，避免并发 append 抢同一个 EOF；direct `O_APPEND` 仍在 dispatch 层先 `my_lseek(SEEK_END)` 后走 direct write
+- **O_APPEND**：shaoFS buffered write 路径已把 append 语义下推到 `my_write(..., append=true)` / `file_write_append()`，在 inode 写锁内读取 EOF 并写入，避免并发 append 抢同一个 EOF；direct `O_APPEND` 当前通过 `file_write_direct_append()` 在 inode 写锁内读取 EOF、校验 direct DMA 对齐约束并写入，dispatch 层仍会先更新 fd offset 作为兼容处理，但真正的 direct append EOF reservation 在 `file_write_direct_append()` 内完成
 - **fsync**：dirty byte range 精确刷写 + inode metadata sequence 快路径；clean repeated fsync 可以直接返回
 - **sync**：全局刷写 shaoFS 内存脏状态（imap、GDT、inode cache、block cache），用于 FxMark/FIO/Filebench 等会调用 `sync()` 的 benchmark；不会执行 clean unmount 语义或清 dirty marker
 - **stat/fstat**：完整填充 `struct stat`（通过 tree-aware extent 遍历统计 allocated blocks）
+- **rename/access/getdents**：支持 ShaoFS 路径的 `rename`/`renameat`/`renameat2(RENAME_NOREPLACE)`、`access`/`faccessat`/`faccessat2`、`getdents`/`getdents64`，可支撑 LevelDB 常见目录/文件发现流程
+- **read-only mmap**：regular file 支持只读 eager-copy snapshot mmap，足以让未修改 LevelDB 读取 table file；不支持 writable mmap 或完整 shared mmap 语义
 - **Extent hint**：顺序访问 O(1) 块映射
 - **Simple extent tree**：单文件 extent 容量从 legacy 176 扩展到当前 28567，少 extent 文件仍保持 legacy flat indirect 布局
 - **EOF append 预分配与 batch write**：`extent.cc` 仍在普通文件 EOF append 且文件至少 256KB 时预分配 64/128 blocks；当前工作区还在 `file.cc` 增加了 regular-file EOF extension / buffered O_APPEND 的 full-block batch copy 路径，满足 64KB 以上、EOF 且 block-aligned 时可用 `dsa_copyv_ex(..., SHAOFS_DSA_WRITE_FROM_USER)` 批量从用户 buffer 写入 block cache
@@ -2352,6 +2428,44 @@ sudo /home/syh/MyProj1/junction/lib/caladan/spdk/build/bin/spdk_nvme_perf \
 
 现场状态：本复现实验结束后已执行 SPDK setup reset，`/dev/nvme2n1` 在 Linux `nvme` 驱动下，无文件系统签名，且全盘已写过。后续 ShaoFS/ext4 实验必须重新格式化。
 
+### 8.13 2026-06-03 ShaoFS 重构阶段结果
+
+主要价值在于把大函数中的隐式状态、重复分支和补丁式路径拆成更明确的 helper 和小结构体，降低后续维护成本。主要涉及：
+
+- `shaofs/syscall.cc`：把 `my_open()` / `my_mkdir()` / `my_fsync()` 中的路径准备、inode 初始化、目录创建、dirty-range fsync 等逻辑拆成命名 helper；`my_mkdir()` 的错误返回现在更明确地保持负 errno 语义。
+- `shaofs/file.cc` / `file.h`：引入 `CachedWriteOp`，把 cached write 的参数组收敛；拆出 `write_cached_existing_block()`、`write_cached_allocated_block_locked()`、`file_write_extend_locked()`、`direct_write_one_block_locked()`；direct `O_APPEND` 由 `file_write_direct_append()` 在 inode 写锁内完成 EOF reservation。
+- `shaofs/blockCache.cc`：`bc_flush_blocks_contiguous()` 改用 `CachedFlushRun` 明确描述 contiguous flush run，并拆出 writeback/metadata flush 的判断与提交 helper。
+- `shaofs/journal.cc`：repair/recovery 路径使用 `CFreeBuffer<T>` 管理 C 分配内存，并拆出 journal slot 分类、slot 收集、replay、clear 和 dirty mount repair helper。
+- `shaofs/extent.h/cc`：补充给 recovery/repair 使用的 disk inode extent 遍历 helper，避免 journal 修复路径继续手写 extent 扫描细节。
+
+重构后正确性检查结果目录：
+
+```text
+/tmp/shaofs_plan2_phase6_correctness_20260603
+```
+
+
+
+Filebench 四项性能对比使用 2026-06-03 Phase0 baseline 和 plan2 final 结果；结果目录如下：
+
+```text
+junction/fs/mytest/scripts/results/filebench_compare_20260603_010941
+junction/fs/mytest/scripts/results/filebench_compare_plan2_final_20260603_015704
+junction/fs/mytest/scripts/results/filebench_compare_plan2_final_fileserver_rerun_20260603_020235
+junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_20260603_020408
+```
+
+| Workload | Phase0 baseline ShaoFS ops/s | Final ShaoFS ops/s | 变化 |
+|----------|------------------------------:|-------------------:|-----:|
+| fileserver | 62,900.199 | 62,460.787 | -0.70% |
+| webserver | 484,067.536 | 483,673.175 | -0.08% |
+| varmail | 177,792.079 | 173,705.862 | -2.30% |
+| webproxy | 389,611.111 | 612,508.355 | +57.21% |
+
+`fileserver` 和 `varmail` 的 final 首轮曾低于 baseline，随后单项重跑后恢复到上表数值；因此当前没有确认到超过 10% 的性能回退。正式论文数据仍应多轮重复并记录均值/方差，不能只引用单轮结果。
+
+本轮测试结束后已清理测试进程；接手时仍建议先执行 `pgrep -a iokerneld` / `pgrep -a junction_run` 确认现场干净。2026-06-03 当时构建缓存中 `SHAOFS_CRASH_CONSISTENCY=ON`、`SHAOFS_IO_PREEMPT=ON`；当前 cache 状态以 `1.6` 为准。
+
 ---
 
 ## 第九章：已知缺陷与待办事项
@@ -2361,32 +2475,36 @@ sudo /home/syh/MyProj1/junction/lib/caladan/spdk/build/bin/spdk_nvme_perf \
 1. **并发文件创建未充分测试**：多线程同时 `open(O_CREAT)` 在同一目录下创建不同文件的正确性未验证
 2. **Extent tree 仍是固定深度**：旧的 176 extent 上限已通过 simple extent tree 扩展到 28567 extents，但它不是无限结构；超过 root/leaf 容量或极端乱序碎片写仍会失败或落入较重的收集/排序/重写 slow path
 3. **高线程混合负载表现需要重新确认**：历史上曾关注 cache shard 竞争，但具体性能结论不再写入本文档，后续应重新 benchmark
-4. **`rmdir` 尚未实现 shaoFS 专用路径**：`unlink` / `unlinkat` 普通文件删除已接入 `my_unlink()`；`unlinkat(..., AT_REMOVEDIR)` / `rmdir` 仍走 Junction 原生 VFS 路径，shaoFS 目录删除语义尚未实现
-5. **无 `getdents64`**：目录列表需要直接读取 Dirent 结构
-6. **时间戳全为 0**：DInode 有 atime/mtime/ctime 字段但无代码设置
-7. **O_DIRECT user-buffer DMA 适用范围有限**：当前已实现严格约束下的 direct user-buffer DMA；请求层要求 `buf`/`len`/`offset` 4KB 对齐，但底层仍会对覆盖区间按 2MB 粒度注册。FIO 已做 2MB arena 适配；Filebench 等通用 benchmark 不一定天然满足这些约束，需专门确认
-8. **FIO 适配是源码补丁而非上游通用修复**：当前只保证本项目常用参数（特别是 `--thread=1`、psync、shaoFS 路径）可跑通；不要默认它覆盖 FIO 全部 job 组合。
-9. **`MYPREFIX` 与测试路径书写存在历史不一致**：当前代码定义为 `"FSHAO"`，`SHAOFS_REALPATH()` 已兼容 `FSHAO/...` 与 `FSHAO:/...`，但 FIO 当前源码仍将未转义 `:` 作为 filename/directory 分隔符，因此 FIO 命令建议写 `FSHAO/`；若恢复 `FSHAO:`，必须设计并验证 FIO 参数转义方案。
-10. **`IO_PREEMPT` 只在特定场景下显著收益**：它主要解决 CPU-bound uthread 阻塞 SPDK completion poll 的问题；没有 CPU-bound 干扰、kthread 充足或大块顺序吞吐场景下，收益可能较小甚至需要评估额外 UIPI 开销。
-11. **当前构建缓存开启了 `SHAOFS_IO_PREEMPT`**：`build/CMakeCache.txt` 当前为 ON，但 CMake 默认值仍为 OFF。做性能对比时必须明确重新 configure，避免把 ON/OFF 结果混淆。
-12. **Crash consistency 不是完整事务语义**：当前只保证异常退出后元数据合法、自洽；普通数据块不 journal，不完整创建/写入可能被 repair 清理或留下已落盘的数据内容。
-13. **Journal metadata map 依赖目录 extent 登记**：如果后续新增目录扩容、rename、rmdir 或新的目录写路径，必须确保新目录块被 `journal_register_metadata_block()` 登记，否则该目录块写回可能绕过 journal。
-14. **FS base 策略是针对 shaoFS 的混合修复，不是 Junction 全局 TLS 架构终局**：当前已经覆盖 shaoFS guard 内 park/yield 的场景，但其他隐式进入 runtime libc 且可能 yield 的路径仍需单独审计。
-15. **Filebench patch 改变 procflow 执行模型**：当前 Filebench 适配版用于跑通 Junction/shaoFS 学术负载；它不是对上游 Filebench 多进程语义的完整兼容。
-16. **32768 inode 边界尚未完整耗尽验证**：当前已修复约 8192 inode 附近失败的问题，并验证过 10000 文件级别场景；完整创建到接近 `INODENUM=32768` 后的行为仍应补充压力测试。
-17. **当前工作区存在未跟踪 benchmark/patch/report/script 文件**：`junction/fs/mytest/benchmark/`、`junction/fs/mytest/scripts/`、`junction/fs/shaofs/OPTIMIZATION_REPORT.md`、`junction/fs/shaofs/IOPS_BENCHMARK_REPORT.md` 等当前在主仓库中显示为 untracked 或包含大量未跟踪结果；接手前应确认哪些需要纳入版本控制
-18. **FxMark patch 是 Junction 适配版，不是上游语义完整等价实现**：当前把 FxMark worker 从 process/fork 模型改成同进程 pthread 模型，只验证了 DRBL 跑通。涉及进程隔离、真实多进程扩展性或其他 FxMark workload 的结论需要单独验证。
-19. **FxMark 多 worker smoke 不是多核扩展性结果**：2026-05-15 跑 FxMark 时的 `build/junction/caladan_test.config` 只有 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`，所以 `--ncore 8` 并不表示 Junction/shaoFS 使用了 8 个 runtime kthreads。2026-05-19 当时 config 曾改为 `runtime_kthreads=10` / `runtime_spinning_kthreads=0` / `runtime_quantum_us=100`；2026-05-20 当前 config 又已改为 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`。正式多核实验必须重新记录并验证当前 config。
-20. **`sync()` 是全局 flush，不是 clean unmount**：`usys_sync()` 当前调用 `shaofs_sync_all()` 刷写脏状态，但不会调用 `journal_mark_clean()`，也不会清除 `runtime_info->spdk_uipi`。如果测试依赖 clean shutdown 语义，仍应让 `junction_run` 正常退出走 `final_flush()`。
-21. **透明底层 read submit batching 实验已回退**：2026-05-17 的 pending-submit batching 在 128-job FIO 上没有提升，`delay_cmd_submit` 又导致初始化阶段 timeout。当前保留的是显式 `readv/preadv` batch read；不要把已回退的 `SHAOFS_STORAGE_READ_BATCH` 环境变量或 pending-list 设计当作现有功能。
-22. **`writev/pwritev` 尚未接入 shaoFS direct 路径**：当前 `readv/preadv` 对 shaoFS direct fd 有专门 dispatch；`writev/pwritev/pwritev2` 仍调用 Junction `File::Writev()`，没有走 `my_write()` / `file_write_direct()`。如果 FIO 改用 writev/pwritev engine 或混合写场景，需要先实现并验证 shaoFS dispatch。
-23. **Journal checkpoint 正确性约束不能破坏**：当前 `journal_commit_blocks()` 仍是同步 home-block checkpoint；但 `journal_commit_single_batched()` / `bc_flush_block_batched()` 已使用 async checkpoint lane。维护时必须保留 slot-busy 等待、checkpoint task 的 image copy、`bc_clean_block_if_unchanged()` 和 final/sync 中的 `journal_drain_checkpoint()`，保证同一 metadata block 不会被旧事务镜像乱序覆盖新事务镜像，也不能在 home checkpoint 完成前把 cache entry 误当作 clean。
-24. **`fsync` dirty range 依赖所有元数据变更正确递增 `inode_dirty_seq`**：新增会影响 inode 盘上元数据的路径时必须调用 `mark_inode_metadata_dirty()`；否则 clean fsync 快路径可能误判 inode 不需要刷写。
-25. **后台 data writeback 只应覆盖适合的 data path**：当前 large EOF/batch write path 会调用 `bc_mark_data_block_dirty()` 入队，小块标量写主要只调用 `bc_mark_block_dirty()`。不要为了“统一接口”把所有小写都强制入队；这会增加队列锁、后台 I/O 和读主导 Filebench 场景的干扰。
-26. **FIO random-read 小数据集会误导 PM9A3 上限判断**：旧 `psync_128job_randread_sweep.fio` 的 128-job × 128MiB 规模只有约 16GiB，不适合证明全盘 4KB random read 硬件上限。后续 random-read IOPS 对比应优先使用 `psync_128job_randread_large.fio` 或明确记录每轮 `size/numjobs/range`。
-27. **PM9A3 raw baseline 必须匹配 LBA 状态**：2026-06-01/02 已确认 discard/unwritten LBA 可测到约 1.17M IOPS，而已写数据 LBA 约 583K IOPS。ShaoFS/ext4 读文件数据时应和“已写数据 LBA”baseline 对比；不要拿 discard 后全盘 randread 的 1.17M 直接判断文件系统没有打满硬件。
-28. **2026-06-01/02 只完成了 O_DIRECT 256-job 对比，buffered I/O 尚未重跑**：当前 `8.12` 表格不能代表 buffered read 场景，也不能代表 page cache/block cache 命中场景。
-29. **当前目标盘现场状态不是文件系统可用状态**：最后一次裸盘复现实验后，`/dev/nvme2n1` 无文件系统签名并已被 SPDK 写满；下一轮 ShaoFS 或 ext4 实验必须显式重新格式化，不能直接复用当前盘。
+4. **`rmdir` 尚未实现 shaoFS 专用路径**：`unlink` / `unlinkat` 普通文件删除已接入 `my_unlink()`；`rename`/`access`/`getdents64` 已实现；但 `usys_rmdir` 和 `unlinkat(..., AT_REMOVEDIR)` 仍走 Junction 原生 VFS，不能删除 ShaoFS 目录
+5. **时间戳全为 0**：DInode 有 atime/mtime/ctime 字段但无代码设置
+6. **O_DIRECT user-buffer DMA 适用范围有限**：当前已实现严格约束下的 direct user-buffer DMA；请求层要求 `buf`/`len`/`offset` 4KB 对齐，但底层仍会对覆盖区间按 2MB 粒度注册。FIO 已做 2MB arena 适配；Filebench 等通用 benchmark 不一定天然满足这些约束，需专门确认
+7. **FIO 适配是源码补丁而非上游通用修复**：当前只保证本项目常用参数（特别是 `--thread=1`、psync、shaoFS 路径）可跑通；不要默认它覆盖 FIO 全部 job 组合。
+8. **`MYPREFIX` 与测试路径书写存在历史不一致**：当前代码定义为 `"FSHAO"`，`SHAOFS_REALPATH()` 已兼容 `FSHAO/...` 与 `FSHAO:/...`，但 FIO 当前源码仍将未转义 `:` 作为 filename/directory 分隔符，因此 FIO 命令建议写 `FSHAO/`；若恢复 `FSHAO:`，必须设计并验证 FIO 参数转义方案。
+9. **`IO_PREEMPT` 只在特定场景下显著收益**：它主要解决 CPU-bound uthread 阻塞 SPDK completion poll 的问题；没有 CPU-bound 干扰、kthread 充足或大块顺序吞吐场景下，收益可能较小甚至需要评估额外 UIPI 开销。
+10. **当前构建缓存关闭了 `SHAOFS_IO_PREEMPT`**：`build/CMakeCache.txt` 当前为 OFF，CMake 默认值也为 OFF。做性能对比时必须明确重新 configure，避免把 ON/OFF 结果混淆。
+11. **Crash consistency 不是完整事务语义**：当前只保证异常退出后元数据合法、自洽；普通数据块不 journal，不完整创建/写入可能被 repair 清理或留下已落盘的数据内容。
+12. **Journal metadata map 依赖目录 extent 登记**：如果后续新增目录扩容、rename、rmdir 或新的目录写路径，必须确保新目录块被 `journal_register_metadata_block()` 登记，否则该目录块写回可能绕过 journal。
+13. **FS base 策略是针对 shaoFS 的混合修复，不是 Junction 全局 TLS 架构终局**：当前已经覆盖 shaoFS guard 内 park/yield 的场景，但其他隐式进入 runtime libc 且可能 yield 的路径仍需单独审计。
+14. **Filebench patch 改变 procflow 执行模型**：当前 Filebench 适配版用于跑通 Junction/shaoFS 学术负载；它不是对上游 Filebench 多进程语义的完整兼容。
+15. **32768 inode 边界尚未完整耗尽验证**：当前已修复约 8192 inode 附近失败的问题，并验证过 10000 文件级别场景；完整创建到接近 `INODENUM=32768` 后的行为仍应补充压力测试。
+16. **当前工作区存在未跟踪 benchmark/patch/script/result 文件**：`junction/fs/mytest/benchmark/`、`junction/fs/mytest/scripts/`、`junction/fs/mytest/scripts/results/`、`plan.md`、`plan2.md` 等当前在主仓库中显示为 untracked 或包含大量未跟踪结果；接手前应确认哪些需要纳入版本控制。早期文档曾提到的 `junction/fs/shaofs/OPTIMIZATION_REPORT.md` / `IOPS_BENCHMARK_REPORT.md` 当前目录下未发现。
+17. **FxMark patch 是 Junction 适配版，不是上游语义完整等价实现**：当前把 FxMark worker 从 process/fork 模型改成同进程 pthread 模型，只验证了 DRBL 跑通。涉及进程隔离、真实多进程扩展性或其他 FxMark workload 的结论需要单独验证。
+18. **FxMark 多 worker smoke 不是多核扩展性结果**：2026-05-15 跑 FxMark 时的 `build/junction/caladan_test.config` 只有 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`，所以 `--ncore 8` 并不表示 Junction/shaoFS 使用了 8 个 runtime kthreads。2026-05-19 当时 config 曾改为 `runtime_kthreads=10` / `runtime_spinning_kthreads=0` / `runtime_quantum_us=100`；2026-05-20 当前 config 又已改为 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`。正式多核实验必须重新记录并验证当前 config。
+19. **`sync()` 是全局 flush，不是 clean unmount**：`usys_sync()` 当前调用 `shaofs_sync_all()` 刷写脏状态，但不会调用 `journal_mark_clean()`，也不会清除 `runtime_info->spdk_uipi`。如果测试依赖 clean shutdown 语义，仍应让 `junction_run` 正常退出走 `final_flush()`。
+20. **透明底层 read submit batching 实验已回退**：2026-05-17 的 pending-submit batching 在 128-job FIO 上没有提升，`delay_cmd_submit` 又导致初始化阶段 timeout。当前保留的是显式 `readv/preadv` batch read；不要把已回退的 `SHAOFS_STORAGE_READ_BATCH` 环境变量或 pending-list 设计当作现有功能。
+21. **`writev/pwritev` 尚未接入 shaoFS direct 路径**：当前 `readv/preadv` 对 shaoFS direct fd 有专门 dispatch；`writev/pwritev/pwritev2` 仍调用 Junction `File::Writev()`，没有走 `my_write()` / `file_write_direct()`。如果 FIO 改用 writev/pwritev engine 或混合写场景，需要先实现并验证 shaoFS dispatch。
+22. **Journal checkpoint 正确性约束不能破坏**：当前 `journal_commit_blocks()` 仍是同步 home-block checkpoint；但 `journal_commit_single_batched()` / `bc_flush_block_batched()` 已使用 async checkpoint lane。维护时必须保留 slot-busy 等待、checkpoint task 的 image copy、`bc_clean_block_if_unchanged()` 和 final/sync 中的 `journal_drain_checkpoint()`，保证同一 metadata block 不会被旧事务镜像乱序覆盖新事务镜像，也不能在 home checkpoint 完成前把 cache entry 误当作 clean。
+23. **`fsync` dirty range 依赖所有元数据变更正确递增 `inode_dirty_seq`**：新增会影响 inode 盘上元数据的路径时必须调用 `mark_inode_metadata_dirty()`；否则 clean fsync 快路径可能误判 inode 不需要刷写。
+24. **后台 data writeback 只应覆盖适合的 data path**：当前 large EOF/batch write path 会调用 `bc_mark_data_block_dirty()` 入队，小块标量写主要只调用 `bc_mark_block_dirty()`。不要为了“统一接口”把所有小写都强制入队；这会增加队列锁、后台 I/O 和读主导 Filebench 场景的干扰。
+25. **FIO random-read 小数据集会误导 PM9A3 上限判断**：旧 `psync_128job_randread_sweep.fio` 的 128-job × 128MiB 规模只有约 16GiB，不适合证明全盘 4KB random read 硬件上限。后续 random-read IOPS 对比应优先使用 `psync_128job_randread_large.fio` 或明确记录每轮 `size/numjobs/range`。
+26. **PM9A3 raw baseline 必须匹配 LBA 状态**：2026-06-01/02 已确认 discard/unwritten LBA 可测到约 1.17M IOPS，而已写数据 LBA 约 583K IOPS。ShaoFS/ext4 读文件数据时应和“已写数据 LBA”baseline 对比；不要拿 discard 后全盘 randread 的 1.17M 直接判断文件系统没有打满硬件。
+27. **2026-06-01/02 只完成了 O_DIRECT 256-job 对比，buffered I/O 尚未重跑**：当前 `8.12` 表格不能代表 buffered read 场景，也不能代表 page cache/block cache 命中场景。
+28. **当前目标盘现场状态不是文件系统可用状态**：最后一次裸盘复现实验后，`/dev/nvme2n1` 无文件系统签名并已被 SPDK 写满；下一轮 ShaoFS 或 ext4 实验必须显式重新格式化，不能直接复用当前盘。
+29. **`DirIndex` 有小目录内存放大风险**：当前 `DirIndexChunk` 固定包含 512 个 `DirIndexNode`，在 x86_64 上约 148KB；一个小目录只要触发 `dir_ensure_index_locked()` 就会分配一整个 chunk。少量热点目录可接受，但大量小目录 create/delete 负载可能放大内存占用。
+30. **`dentryCache` 与 `DirIndex` 的取舍尚未通过实验定论**：二者职责不同，`dentryCache` 是全局路径解析 LRU，`DirIndex` 是单目录内部索引并维护 free slot/live child；不能直接删除 `DirIndex`。是否弱化或删除 `dentryCache` 需要先做 path lookup、Filebench webserver/webproxy 和多目录压力测试。
+31. **多盘 auto attach 存在 stale volume 选择风险**：默认 `caladan_test.config` 不写 `storage_pci_addrs` 时会 attach 所有 SPDK 可见 NVMe；`shaofs_read_primary_superblock()` 会扫描并选择 v2 primary superblock。如果额外盘残留另一个 ShaoFS v2 primary superblock，可能选中非预期 volume。正式实验请显式配置 `storage_pci_addrs` 并与 `mkfs.sh` 参数一致。
+32. **ShaoFS mmap 是 LevelDB 兼容层，不是完整 mmap 文件系统实现**：只支持 regular file read-only eager-copy snapshot；不要把它用于 writable mmap、共享写回、数据库间共享内存或 mmap coherence 语义验证。
+33. **跨目录 rename 对目录有限制**：`dir_replace_entry_cross_dir()` 当前对 source 为 DIRECTORY 返回 `-EXDEV`，同目录目录 rename 已通过测试；如果未来要完整支持 POSIX 目录 rename/rmdir，需要重新审计 `.`/`..`、nlink、空目录检查和 crash consistency。
 
 ### 9.2 优先待办任务
 
@@ -2477,7 +2595,7 @@ sudo /home/syh/MyProj1/junction/lib/caladan/spdk/build/bin/spdk_nvme_perf \
 - 每次 ext4 测试前确认 `/home/syh/mkfs/reset_ext4.sh` 成功格式化并挂载目标盘，避免拿旧数据或 page cache 结果做对比。
 
 **Task 15: 清理或纳入未跟踪工作区文件**
-- 当前 benchmark patch、Filebench WML 和 shaoFS 报告文件大量处于 untracked 状态。
+- 当前 benchmark patch、Filebench WML、`plan.md` / `plan2.md` 和 `junction/fs/mytest/scripts/results/` 下的实验结果大量处于 untracked 状态。
 - 接手者应先决定哪些是正式资产，哪些只是临时实验输出，再统一加入版本控制或清理；不要盲目删除用户可能仍需要的实验文件。
 
 **Task 16: 完整验证 inode 上限**
@@ -2504,12 +2622,36 @@ sudo /home/syh/MyProj1/junction/lib/caladan/spdk/build/bin/spdk_nvme_perf \
 - 覆盖 clean repeated fsync、dirty append+fsync、direct read after buffered fsync、同步 checkpoint 后 clean shutdown、async checkpoint 未完成时 clean shutdown、强杀后 recovery。
 - 2026-05-28 清理后已重新构建，并完整跑通 Filebench 四项 shaoFS/ext4 对比；下一步应补更多 targeted crash/checkpoint 回归和多轮 benchmark 重复。
 
+**Task 20A: 固化多盘默认与显式实验配置**
+- 给 1/2/3 盘实验保留独立 config 模板，确保 `storage_pci_addrs` 与 `mkfs.sh` 参数完全一致。
+- 考虑让 auto mode 在发现多个 ShaoFS v2 primary superblock 时直接报错，或增加 volume UUID 选择机制，避免 stale disk 误挂载。
+- 把 `test_shaofs_multidisk_smoke.c`、`test_shaofs_crossdisk_direct.c`、`test_shaofs_buffered_read_bounce.c` 加入固定回归流程；每次多盘 storage wrapper 改动后至少跑默认三盘 smoke。
+
+**Task 21: 评估目录索引与 dentryCache 简化方案**
+- 先写一个大量小目录 create/delete/lookup 压力测试，记录 `DirIndex` chunk 数、目录数量、RSS 和 lookup/add/delete 吞吐，确认 148KB/chunk 是否会成为目标场景瓶颈。
+- 如果内存放大明显，优先考虑小目录不建完整索引、降低 `kDirIndexNodeChunkEntries`，或超过目录项阈值后再建 hash index；修改后必须覆盖 `dir_add_entry()` free slot 复用、`dir_delete_entry()`、`dir_is_empty()` 和 remount 后扫描行为。
+- 评估删除或弱化 `dentryCache` 时，只能把 `namei()` miss/backend 路径改为直接依赖 `dir_lookup()`/`DirIndex`；不能用 `dentryCache` 替代 `DirIndex`，因为前者不保存目录项 offset/free slot/live child。该实验需要和当前 Filebench 四项 baseline 对比，确认 path lookup 性能没有显著下降。
+
 ---
 
 ## 第十章：文件修改历史总览
 
 | 文件 | 修改类型 | 说明 |
 |------|----------|------|
+| `junction/fs/shaofs/storage_volume.h/cc` | Feature + correctness | 2026-06-06 当前多盘核心：扫描 primary superblock，按 PCI 地址建立 formatted disk id 到 runtime dev id 的映射，封装所有 ShaoFS virtual LBA 到 `storage_*_dev()` / `DMA_*_dev()` 的转换；解决 SPDK probe 顺序与 mkfs disk 顺序不一致问题 |
+| `junction/fs/shaofs/fs.h` / `/home/syh/mkfs/fs.h` | On-disk format | v2 superblock/disk table/disk header：`SHAOFS_FORMAT_VERSION=2`、`SHAOFS_MAX_DISKS=8`、`ShaoFSDiskEntry`、`ShaoFSDiskHeader` |
+| `/home/syh/mkfs/mkfs.c` / `/home/syh/mkfs/mkfs.sh` | Multi-disk mkfs | mkfs 支持 1..8 盘，data group 按盘分配，disk0 保存 metadata/journal；`mkfs.sh` 无参数默认格式化三盘 `0000:5b:00.0 0000:5a:00.0 0000:b9:00.0` |
+| `lib/caladan/runtime/cfg.c` / `runtime/storage.c` / `inc/runtime/storage.h` | Multi-device storage | 支持 `storage_pci_addrs` 显式盘列表；默认空配置 auto attach 所有 SPDK 可见 NVMe；新增 `storage_*_dev()`、`storage_dev_count()`、`storage_dev_pci_addr()` 等多设备 API |
+| `junction/fs/core.cc` / `junction/fs/file.cc` / `shaofs/syscall.cc` / `shaofs/dir.cc` | Syscall compatibility | 2026-06-05 实现 ShaoFS `rename`/`renameat`/`renameat2(RENAME_NOREPLACE)`、`access`/`faccessat`/`faccessat2`、`getdents`/`getdents64`，用于 LevelDB 和普通目录枚举 |
+| `junction/fs/file.cc` | mmap compatibility | 2026-06-06 实现 ShaoFS regular file read-only eager-copy snapshot mmap，支撑未修改 LevelDB；明确不支持 writable mmap/shared writeback |
+| `junction/fs/mytest/test_shaofs_rename_access_readdir.c` / `test_shaofs_mmap.c` / `test_shaofs_buffered_read_bounce.c` / `test_shaofs_multidisk_smoke.c` | Regression tests | 分别覆盖 rename/access/readdir、ShaoFS mmap、非 O_DIRECT buffered read bounce、默认/多盘 smoke 场景 |
+| `reports/scale.md` / `test.md` | Experiment docs | `reports/scale.md` 记录 ShaoFS/ext4 1/2/3 盘线程/核数 IOPS 扩展实验；`test.md` 记录 YCSB-cpp + unmodified LevelDB on ShaoFS 的复现步骤和结果 |
+| `shaofs/syscall.cc` | Refactor | 2026-06-03 plan2：拆分 `my_open()` / `my_mkdir()` / `my_fsync()` 的路径准备、inode 初始化、目录插入和 dirty-range fsync helper；目标是降低大函数认知负担，行为由 plan2 Phase6 correctness 和 Filebench final 验证 |
+| `shaofs/file.cc` / `shaofs/file.h` | Refactor + correctness | 2026-06-03 plan2：引入 `CachedWriteOp`，拆出 cached existing-block/new-block/EOF extension helper 和 direct 单块写 helper；direct `O_APPEND` 由 `file_write_direct_append()` 在 inode 写锁内完成 EOF reservation |
+| `shaofs/blockCache.cc` | Refactor | 2026-06-03 plan2：`bc_flush_blocks_contiguous()` 改用 `CachedFlushRun` 表达连续 flush run，并拆出 data/metadata flush 判断与提交 helper |
+| `shaofs/journal.cc` | Refactor | 2026-06-03 plan2：repair/recovery 使用 `CFreeBuffer<T>` 管理 C buffer，并把 slot 分类、收集、replay、clear、dirty mount repair 拆成小 helper |
+| `shaofs/extent.h/cc` | Refactor | 2026-06-03 plan2：补充 disk inode extent 遍历 helper，供 journal repair/recovery 复用，减少修复路径手写 extent 扫描 |
+| `shaofs/dir.cc` | Design note | 2026-06-03 review：确认 `DirIndex` 是目录 inode 内部运行时索引，和全局 `dentryCache` 不等价；plan2 未删除该机制，但记录了小目录内存放大风险 |
 | `shaofs/group.cc` | Bug fix + perf | 移除热路径 log_info；`alloc_block` 中 write_access 移到 kguard 之前 |
 | `shaofs/file.cc` | Perf + feature | 拆分 file_write 锁范围；新增 truncate_inode + free_inode_data_blocks；新增 file_read/write_direct；当前 O_DIRECT 请求层要求 `buf`/`len`/`offset` 4KB 对齐，底层按覆盖 2MB 区间注册 |
 | `shaofs/file.cc` | Feature | 新增 `file_readv_direct()`：shaoFS O_DIRECT `readv/preadv` 聚合多个整块 iovec，调用 `storage_read_aligned_batch()` 一次提交多个 read 并只 park 一次；dirty cache、sparse hole 或非整块场景 fallback 到 scalar direct read |
@@ -2628,3 +2770,92 @@ sudo /home/syh/MyProj1/junction/lib/caladan/spdk/build/bin/spdk_nvme_perf \
 | `junction/fs/mytest/shaofs_direct_io_example.c` | New example | 最小 shaoFS O_DIRECT 示例：2MB arena 内 4KB 子区间 pwrite/pread |
 | `junction/fs/mytest/test_user_dma_direct.c` | New test | 验证 2MB arena、4KB 子区间和非 4KB 对齐拒绝等 Direct user-buffer DMA 合约 |
 | `junction/fs/mytest/batch_direct_read_bench.c` | New benchmark | 对比 O_DIRECT scalar `pread()` 与 batch `preadv()`，用于验证 `file_readv_direct()` / `storage_read_aligned_batch()` |
+
+## 2026-06-05 Multi-Disk HWQ ABI Optimization
+
+- `plan.md` 的 `2026-06-05 Multi-Disk Storage HWQ ABI Optimization` 已全部完成并勾选。
+- Caladan control ABI 已从 version 17 bump 到 18：`thread_spec` 新增 `storage_hwq_count` + `storage_hwqs[CONTROL_STORAGE_MAX_DEVS]`，并保留旧 `storage_hwq` 作为 disk0 兼容字段。
+- `q_ptrs` 中原 `pad3[4]` 改为共享 `storage_tails[]`，disk0 继续使用旧 `storage_tail`，disk1+ 的 NVMe shadow tail 使用 `storage_tails[dev_id]`，避免 iokernel 读取 runtime-private tail 指针。
+- runtime `storage_init_thread()` 现在为每个已 attach 设备发布 CQ/consumer_idx；iokernel `control.c` 导入全部 storage HWQ；`sched.c` 和 `main.c` 遍历所有 storage HWQ 做 delay measurement 与 completion-triggered yield。
+- `lib/CMakeLists.txt` 已让 Caladan external build 继承顶层 `CMAKE_C_COMPILER/CMAKE_CXX_COMPILER`，修复普通 `scripts/build.sh` 下 Caladan gcc-12 与 Junction g++-13 LTO 版本混用问题。
+- 正确性已验证：单盘 `test_shaofs_direct_correctness` / `test_shaofs_syscall_correctness`；两盘 `test_shaofs_multidisk_smoke` / `test_shaofs_crossdisk_direct` / `test_shaofs_direct_correctness` / `test_shaofs_syscall_correctness`。
+- 性能结果见 `logs/multik_opt_20260605/report.md` 和 `logs/multik_opt_20260605/hwq_abi_perf/summary_compare_opt2.txt`。32 threads、4KB O_DIRECT random read、32x512MiB 文件集下，相比 opt2：k=1 +0.0020%，k=2 +0.1309%，k=4 -0.0110%，k=8 -0.0296%。结论：吞吐基本中性，但应保留，因为它补齐了 iokernel 只观察 disk0 completion queue 的多盘架构缺口。
+
+## 2026-06-05 Application Uthread Sweep
+
+- 目标：验证应用 pthread/Caladan uthread 数增加后，是否能提供足够 outstanding synchronous 4KB direct read，从而打满 1 盘/2 盘。
+- 结果目录：`logs/uthread_sweep_20260605/`；汇总文件：`logs/uthread_sweep_20260605/summary_uthread_sweep.txt`。
+- 数据集：512 个 `FSHAO:/fio128_large.<id>` 文件，每个 256MiB；单盘 `0000:5b:00.0` 与两盘 `0000:5b:00.0,0000:5a:00.0` 均重新 mkfs 后准备。
+- runtime 固定 `runtime_kthreads=1`，只扫描 app threads `1,2,4,8,16,32,64,128,256,512`。
+- 结论：低并发下两盘优势不明显；高并发下两盘接近线性扩展。512 app threads 时，单盘 574,465 IOPS / 2244 MiB/s，两盘 1,142,334 IOPS / 4462 MiB/s，speedup=1.9885x。此前 32-thread 只看到约 1.24x，是因为并发源不足，不足以充分填满两个 NVMe。
+
+## 2026-06-05 Ext4 One-Core Comparison
+
+- ext4 对比测试已完成，详细复现命令和结果已写入 `reports/scale.md`；原始日志在 `logs/ext4_scale_20260605/`。
+- 设备先通过 `/home/syh/spdk/scripts/setup.sh reset` 从 SPDK/VFIO 交还 Linux 内核；本轮映射为 `0000:5b:00.0 -> /dev/nvme2n1`，`0000:5a:00.0 -> /dev/nvme3n1`。
+- 新增 ext4 测试源：`junction/fs/mytest/ext4_prepare_large_files.c` 和 `junction/fs/mytest/ext4_direct_randread_iops.c`。行为与 ShaoFS benchmark 一致，只是路径根目录改为命令行参数。
+- ext4 单盘使用 `/dev/nvme2n1`，挂载到 `/mnt/ext4_shao_scale1`；ext4 两盘使用 mdadm RAID0，`--chunk=64K`，挂载到 `/mnt/ext4_shao_scale2`。benchmark 进程用 `taskset -c 64` 固定一个 CPU。
+- 结果：ext4 单盘峰值约 244,367 IOPS，RAID0 两盘峰值约 215,840 IOPS，RAID0 在该 one-core 同步 4KB O_DIRECT random-read workload 下没有带来提升。相同线程数下，ShaoFS 512-thread 单盘/两盘分别约 574,465 / 1,142,334 IOPS，对 ext4 分别约 2.80x / 6.07x。
+- 清理状态：测试结束后 `/mnt/ext4_shao_scale2` 已卸载，`/dev/md/shaofs_ext4_test` 已停止；目标盘仍绑定 Linux NVMe 驱动，后续 ShaoFS/SPDK 测试前需要重新运行 mkfs 或 SPDK setup。
+
+## 2026-06-05 Core Count Sweep: ShaoFS vs Ext4
+
+- 用户要求：线程数固定为 512，核数分别为 1..10，对 ShaoFS/ext4、1 盘/2 盘共 40 组 IOPS 实验；每完成一组立即记录到文件。
+- 计划状态：`plan.md` 中 `2026-06-05 Core Count Sweep: ShaoFS vs Ext4` 已全部完成并勾选。
+- 自动化脚本：`junction/fs/mytest/scripts/run_core_count_sweep.sh`。运行方式：
+
+```sh
+cd /home/syh/MyProj1/junction
+junction/fs/mytest/scripts/run_core_count_sweep.sh \
+  > logs/core_sweep_20260605/run_core_count_sweep.log 2>&1
+```
+
+- 原始数据：`logs/core_sweep_20260605/results.csv`，共 41 行，即表头 + 40 个数据点。
+- 汇总数据：`logs/core_sweep_20260605/summary_by_core.csv` 和 `logs/core_sweep_20260605/summary_core_sweep.md`。
+- workload：512 threads，512 个 256MiB 文件，4KB `O_DIRECT` random `pread()`，每点 8 秒。
+- ShaoFS 核数含义：`runtime_kthreads=1..10`；ext4 核数含义：`taskset -c 64`、`64-65`、...、`64-73`。
+- 设备：1 盘使用 `0000:5b:00.0`；2 盘使用 `0000:5b:00.0,0000:5a:00.0`；ext4 2 盘使用 Linux mdadm RAID0，64KB chunk。
+- 校验：40 个组合均存在，所有行 `threads=512`、`seconds=8`、`errors=0`。
+- 清理状态：脚本结束后确认无 stale `iokerneld`、无 active md RAID、无 `/mnt/ext4_core_sweep*` 挂载。
+- 主要结果：
+  - ShaoFS 1 盘：1 核 574,022 IOPS；10 核 582,620 IOPS，单核已基本打满盘。
+  - ShaoFS 2 盘：1 核 1,143,187 IOPS；10 核 1,158,841 IOPS，两盘相对单盘约 1.99x。
+  - ext4 1 盘：1 核 175,537 IOPS；4 核后约 582K IOPS，说明 ext4 需要更多 CPU 才能打满单盘。
+  - ext4 RAID0 2 盘：1 核 182,702 IOPS；7 核后约 1.15M IOPS，说明 ext4 需要约 7 个 CPU 才能打满两盘。
+  - 1 核公平比较：ShaoFS 对 ext4 为 3.27x（1 盘）和 6.26x（2 盘）。
+  - 10 核时两者接近，是因为都受相同 NVMe 介质上限约束，而不是 ext4 单核路径开销消失。
+
+## 2026-06-05 Three-Disk ShaoFS vs Ext4 Experiments
+
+- 新增目标盘：`0000:b9:00.0`，Linux 下为 `/dev/nvme1n1`。
+- 三盘集合：`0000:5b:00.0`、`0000:5a:00.0`、`0000:b9:00.0`。ext4 阶段映射为 `/dev/nvme2n1`、`/dev/nvme3n1`、`/dev/nvme1n1`。
+- 自动化脚本：`junction/fs/mytest/scripts/run_3disk_sweeps.sh`。
+- 原始结果：`logs/three_disk_sweep_20260605/thread_sweep.csv` 和 `logs/three_disk_sweep_20260605/core_sweep.csv`。
+- 汇总结果：`logs/three_disk_sweep_20260605/summary_3disk_sweeps.md`。
+- workload：512 个 256MiB 文件，4KB `O_DIRECT` random `pread()`，每点 8 秒。
+- ext4 三盘使用 Linux RAID0，64KB chunk，ext4 `stride=16,stripe-width=48`，挂载点 `/mnt/ext4_3disk_sweep`。
+- 校验：两个 CSV 各 20 个数据点，所有行 `disk_count=3`、`seconds=8`、`file_size=256M`、`errors=0`。
+- 清理状态：测试结束后无 stale `iokerneld`、无 active md RAID、无 `/mnt/ext4_3disk_sweep` 挂载；三块盘均留在 Linux `nvme` driver 下。
+- 主要结果：
+  - 线程 sweep，ShaoFS `runtime_kthreads=1`：峰值为 256 threads 下 1,327,484 IOPS；512 threads 为 1,175,420 IOPS。
+  - 线程 sweep，ext4 RAID0 单 CPU：高线程下约 196K-216K IOPS。
+  - 核数 sweep，固定 512 threads：ShaoFS k=1 为 1,179,056 IOPS，k=2 后约 1.70M IOPS 并持平。
+  - ext4 RAID0 固定 512 threads：1 CPU 为 210,360 IOPS，10 CPU 为 1,648,027 IOPS。
+  - 结论：ShaoFS 能使用第三块盘，但三盘固定 512-thread workload 至少需要 2 个 runtime kthread 才能打满当前三盘介质上限；ext4 需要接近 10 个 CPU 才追到类似上限。
+
+## 2026-06-06 Default Auto Multi-Disk Runtime
+
+- 默认 ShaoFS 路径已改为三盘：`/home/syh/mkfs/mkfs.sh` 无参数默认格式化 `0000:5b:00.0`、`0000:5a:00.0`、`0000:b9:00.0`；Caladan `cfg_storage_pci_addrs` 默认空字符串，`storage_parse_pci_addrs()` 将其解释为 auto attach 所有 SPDK 可见 NVMe。
+- `build/junction/caladan_test.config` 当前只写 `enable_storage 1`，没有 `storage_pci_addrs` 行。启动日志应出现 `cfg: storage PCI addrs <auto>` 和 `storage: auto-attached 3 NVMe controller(s)`。
+- 已执行验证：`make -C build -j8` 通过；`sudo bash /home/syh/mkfs/mkfs.sh` 默认格式化三盘通过；`test_shaofs_multidisk_smoke` 在默认 `caladan_test.config` 下通过，日志在 `logs/default_auto_multidisk_20260606/smoke.log`，结果为 `Results: 21 passed, 0 failed`。
+- 该次验证中 SPDK runtime dev 顺序与 mkfs disk 顺序不同，日志显示 ShaoFS 仍能正确映射：`disk 0 runtime_dev=0 pci=0000:5b:00.0`、`disk 1 runtime_dev=2 pci=0000:5a:00.0`、`disk 2 runtime_dev=1 pci=0000:b9:00.0`。这证明 PCI-based mapping 是必要且有效的。
+- 做受控单盘/双盘实验时不要依赖默认 auto mode；请显式执行对应 `mkfs.sh <PCI...>`，并在 config 中写同一组 `storage_pci_addrs <PCI...>`。
+
+## 2026-06-06 LevelDB/YCSB Compatibility State
+
+- ShaoFS 已具备 LevelDB 所需的关键接口：`rename`、`access`、`getdents64` 和 read-only mmap。之前 LevelDB 的 ShaoFS 专用 patch 已不再需要，`/home/syh/patch/levelDB_changes.patch` 当前大小为 0。
+- `/home/syh/scripts/toggle_levelDB.sh apply` 在 patch 为空时会直接 rebuild unmodified LevelDB；`revert` 同样会重建。
+- Focused mmap 回归：`junction/fs/mytest/test_shaofs_mmap.c`，日志 `/tmp/shaofs_mmap_test_20260606_022246/test.log`，status 0，输出 `PASS test_shaofs_mmap`。
+- LevelDB smoke：未修改 LevelDB + ShaoFS mmap 后，`/tmp/leveldb_unpatched_with_shaofs_mmap_20260606_022413/smoke.log` status 0，输出 `leveldb shaofs smoke ok`。
+- YCSB-cpp + unmodified LevelDB：详细复现步骤和矩阵结果在 `test.md`。最后一次 Workload A full rerun `/tmp/ycsb_final_rerun_20260606_023919`：load status 0、throughput `42100 ops/sec`；run status 0、throughput `27890.8 ops/sec`。
+- 仍需注意：ShaoFS mmap 是 read-only eager-copy snapshot，只为 LevelDB table read 场景服务；不能据此声称 ShaoFS 已支持完整 POSIX mmap。

@@ -145,9 +145,7 @@ class File : public std::enable_shared_from_this<File> {
   }
   virtual Status<void> Sync() { return {}; }
   virtual Status<void *> MMap(void *addr, size_t length, int prot, int flags,
-                              off_t off) {
-    return MakeError(EINVAL);
-  }
+                              off_t off);
 
   virtual Status<long> GetDents(std::span<std::byte> dirp, off_t *off) {
     return MakeError(ENOTDIR);

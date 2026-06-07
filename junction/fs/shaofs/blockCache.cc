@@ -2,6 +2,7 @@
 #include "blockCache.h"
 #include "journal.h"
 #include "utili.h"
+#include "storage_volume.h"
 #include "generic_cache/backend.h"
 #include <utility>
 
@@ -83,8 +84,8 @@ static bool write_block_image(BlockID id, const void* image, BlockFlushPolicy po
 #endif
 
     if (policy == BlockFlushPolicy::kBackgroundDataWriteback)
-        return storage_write(image, id, 1) == 0;
-    return DMA_write_block(image, id);
+        return shaofs_storage_write(image, id, 1) == 0;
+    return shaofs_dma_write_block(image, id);
 }
 
 static inline bool flush_policy_cleans_entry(BlockID id, BlockFlushPolicy policy)
@@ -352,7 +353,7 @@ static bool writeback_flush_contiguous_run(const WritebackItem* items, uint32_t 
             sgl_ptrs[i] = &sgl_entries[i];
         }
 
-        ok = write_blocks_to_disk(items[0].block, nr, sgl_ptrs) == 0;
+        ok = shaofs_write_blocks_to_disk(items[0].block, nr, sgl_ptrs) == 0;
         if (ok)
         {
             for (uint32_t i = 0; i < nr; i++)
@@ -559,7 +560,7 @@ bool bc_flush_blocks_contiguous(BlockID start, uint32_t count)
             }
 
             bool ok = nr == 1 ? write_block_image(start, entries[0]->data.data, BlockFlushPolicy::kSyncWriteback)
-                              : write_blocks_to_disk(start, nr, sgl_ptrs) == 0;
+                              : shaofs_write_blocks_to_disk(start, nr, sgl_ptrs) == 0;
             if (!ok) return false;
 
             for (uint32_t i = 0; i < nr; i++)
@@ -627,5 +628,5 @@ bool bc_write_backend(BlockID id, const BlockData& value)
         return journal_commit_single(id, value.data);
     }
 #endif
-    return DMA_write_block(static_cast<const void*>(value.data), id);
+    return shaofs_dma_write_block(static_cast<const void*>(value.data), id);
 }

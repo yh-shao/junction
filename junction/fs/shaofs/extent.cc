@@ -6,6 +6,7 @@
 #include <cstring>
 #include "inodeCache.h"
 #include "journal.h"
+#include "storage_volume.h"
 
 extern "C" {
 #include "../runtime/defs.h"
@@ -964,7 +965,7 @@ bool disk_inode_for_each_extent(const DInode* inode, bool include_direct, bool (
     if (inode->indirect_extent_block == 0) return false;
 
     alignas(BLOCK_SIZE) char root_block[BLOCK_SIZE];
-    if (storage_read(root_block, inode->indirect_extent_block, 1) != 0) return false;
+    if (shaofs_storage_read(root_block, inode->indirect_extent_block, 1) != 0) return false;
 
     if (!uses_extent_tree(inode))
     {
@@ -987,7 +988,7 @@ bool disk_inode_for_each_extent(const DInode* inode, bool include_direct, bool (
         prev_ref_logical = refs[r].logical_start;
 
         alignas(BLOCK_SIZE) char leaf_block[BLOCK_SIZE];
-        if (storage_read(leaf_block, refs[r].leaf_block, 1) != 0) return false;
+        if (shaofs_storage_read(leaf_block, refs[r].leaf_block, 1) != 0) return false;
 
         const ExtentLeafHeader* leaf = leaf_header(leaf_block);
         if (!leaf_valid(leaf) || leaf->extent_count != refs[r].extent_count || leaf->extent_count == 0) return false;
@@ -1028,7 +1029,7 @@ bool disk_inode_for_each_extent_metadata_block(const DInode* inode, bool (*cb)(B
     if (!uses_extent_tree(inode)) return true;
 
     alignas(BLOCK_SIZE) char root_block[BLOCK_SIZE];
-    if (storage_read(root_block, inode->indirect_extent_block, 1) != 0) return false;
+    if (shaofs_storage_read(root_block, inode->indirect_extent_block, 1) != 0) return false;
 
     const ExtentTreeHeader* hdr = tree_header(root_block);
     if (!root_valid(hdr)) return false;

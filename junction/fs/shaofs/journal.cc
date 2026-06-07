@@ -156,13 +156,13 @@ static bool write_zero_block(BlockID blk)
 {
     alignas(BLOCK_SIZE) char zero[BLOCK_SIZE];
     memset(zero, 0, sizeof(zero));
-    return storage_write(zero, blk, 1) == 0;
+    return shaofs_storage_write(zero, blk, 1) == 0;
 }
 
 static bool read_block_header(BlockID blk, JournalHeader* hdr)
 {
     alignas(BLOCK_SIZE) char block[BLOCK_SIZE];
-    if (storage_read(block, blk, 1) != 0) return false;
+    if (shaofs_storage_read(block, blk, 1) != 0) return false;
     memcpy(hdr, block, sizeof(*hdr));
     return true;
 }
@@ -172,18 +172,18 @@ static bool write_block_header(BlockID blk, const JournalHeader& hdr)
     alignas(BLOCK_SIZE) char block[BLOCK_SIZE];
     memset(block, 0, sizeof(block));
     memcpy(block, &hdr, sizeof(hdr));
-    return storage_write(block, blk, 1) == 0;
+    return shaofs_storage_write(block, blk, 1) == 0;
 }
 
 static bool read_full_block(BlockID blk, void* out)
 {
-    return storage_read(out, blk, 1) == 0;
+    return shaofs_storage_read(out, blk, 1) == 0;
 }
 
 static bool write_full_block(BlockID blk, const void* image)
 {
     if (journal_is_metadata_block(blk)) return journal_commit_single(blk, image);
-    return storage_write(image, blk, 1) == 0;
+    return shaofs_storage_write(image, blk, 1) == 0;
 }
 
 static bool read_header_at(BlockID header_lba, JournalHeader* hdr, JournalEntry* entries)
@@ -191,10 +191,10 @@ static bool read_header_at(BlockID header_lba, JournalHeader* hdr, JournalEntry*
     alignas(BLOCK_SIZE) char header_block[BLOCK_SIZE];
     alignas(BLOCK_SIZE) char entry_block[BLOCK_SIZE];
 
-    if (storage_read(header_block, header_lba, 1) != 0) return false;
+    if (shaofs_storage_read(header_block, header_lba, 1) != 0) return false;
     memcpy(hdr, header_block, sizeof(*hdr));
 
-    if (storage_read(entry_block, header_lba + 1, 1) != 0) return false;
+    if (shaofs_storage_read(entry_block, header_lba + 1, 1) != 0) return false;
     memcpy(entries, entry_block, sizeof(JournalEntry) * kMaxJournalEntries);
     return true;
 }
@@ -204,7 +204,7 @@ static bool write_entry_table(BlockID entry_lba, const JournalEntry* entries, ui
     alignas(BLOCK_SIZE) char entry_block[BLOCK_SIZE];
     memset(entry_block, 0, sizeof(entry_block));
     memcpy(entry_block, entries, sizeof(JournalEntry) * count);
-    return storage_write(entry_block, entry_lba, 1) == 0;
+    return shaofs_storage_write(entry_block, entry_lba, 1) == 0;
 }
 
 static uint64_t journal_next_seq_locked()
@@ -230,7 +230,7 @@ static bool journal_write_contiguous_blocks(BlockID start_lba, const void* const
         if (!direct_dma || nr == 1)
         {
             for (uint32_t i = 0; i < nr; i++)
-                if (storage_write(images[done + i], start_lba + done + i, 1) != 0) return false;
+                if (shaofs_storage_write(images[done + i], start_lba + done + i, 1) != 0) return false;
             done += nr;
             continue;
         }
@@ -244,7 +244,7 @@ static bool journal_write_contiguous_blocks(BlockID start_lba, const void* const
             ptrs[i] = &entries[i];
         }
 
-        if (write_blocks_to_disk(start_lba + done, nr, ptrs) != 0) return false;
+        if (shaofs_write_blocks_to_disk(start_lba + done, nr, ptrs) != 0) return false;
         done += nr;
     }
 
@@ -271,7 +271,7 @@ static bool checkpoint_task_home_blocks(const CheckpointTask* task)
 {
     for (uint32_t i = 0; i < task->count; i++)
     {
-        if (storage_write(task->images[i], task->blocks[i], 1) != 0) return false;
+        if (shaofs_storage_write(task->images[i], task->blocks[i], 1) != 0) return false;
         bc_clean_block_if_unchanged(task->blocks[i], task->images[i]);
     }
 
@@ -419,13 +419,13 @@ static bool replay_committed(BlockID header_lba, const JournalHeader& hdr, const
             return false;
         }
 
-        if (storage_read(block, e.image_block, 1) != 0) return false;
+        if (shaofs_storage_read(block, e.image_block, 1) != 0) return false;
         if (fnv1a64(block, BLOCK_SIZE) != e.checksum) 
         {
             log_err("[journal] checksum mismatch for home block %lu", e.home_block);
             return false;
         }
-        if (storage_write(block, e.home_block, 1) != 0) return false;
+        if (shaofs_storage_write(block, e.home_block, 1) != 0) return false;
     }
 
     return write_zero_block(header_lba);
@@ -569,7 +569,7 @@ static bool inode_is_live(const DInode* inodes, uint32_t inum)
 static bool scrub_directory_block(BlockID block, const DInode* inodes)
 {
     alignas(BLOCK_SIZE) char buf[BLOCK_SIZE];
-    if (storage_read(buf, block, 1) != 0) return false;
+    if (shaofs_storage_read(buf, block, 1) != 0) return false;
 
     bool changed = false;
     Dirent* ents = reinterpret_cast<Dirent*>(buf);
@@ -651,7 +651,7 @@ static bool scrub_dir_extent_cb(const iExtent& ext, void* arg)
 
 static bool repair_load_inode_table(DInode* inodes)
 {
-    return storage_read(inodes, sb.itable_blockstart, sb.itable_blocknum) == 0;
+    return shaofs_storage_read(inodes, sb.itable_blockstart, sb.itable_blocknum) == 0;
 }
 
 static bool repair_rebuild_allocation_maps(DInode* inodes,
@@ -1300,7 +1300,7 @@ void journal_build_metadata_map()
     uint64_t scanned = 0;
     for (uint64_t b = 0; b < sb.itable_blocknum; ++b) 
     {
-        if (storage_read(inode_block, sb.itable_blockstart + b, 1) != 0) break;
+        if (shaofs_storage_read(inode_block, sb.itable_blockstart + b, 1) != 0) break;
 
         for (uint32_t i = 0; i < INODENUM_PER_BLOCK && scanned < sb.inode_num; ++i, ++scanned) 
         {

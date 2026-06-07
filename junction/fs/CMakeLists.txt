@@ -41,6 +41,7 @@ add_library(fs
 
   shaofs/fs.cc
   shaofs/group.cc
+  shaofs/storage_volume.cc
   shaofs/blockCache.cc
   shaofs/file.cc
   shaofs/inode.cc

@@ -491,6 +491,13 @@ long usys_symlinkat(const char *target, int dirfd, const char *pathname) {
 }
 
 long usys_rename(const char *oldpath, const char *newpath) {
+  const char *old_realpath = SHAOFS_REALPATH(oldpath);
+  const char *new_realpath = SHAOFS_REALPATH(newpath);
+  if (old_realpath || new_realpath) {
+    if (!old_realpath || !new_realpath) return -EXDEV;
+    return my_rename(old_realpath, new_realpath, true);
+  }
+
   FSRoot &fs = myproc().get_fs();
   Status<Entry> src_entry = LookupEntry(fs, oldpath);
   if (!src_entry) return MakeCError(src_entry);
@@ -503,6 +510,13 @@ long usys_rename(const char *oldpath, const char *newpath) {
 
 long usys_renameat(int olddirfd, const char *oldpath, int newdirfd,
                    const char *newpath) {
+  const char *old_realpath = SHAOFS_REALPATH(oldpath);
+  const char *new_realpath = SHAOFS_REALPATH(newpath);
+  if (old_realpath || new_realpath) {
+    if (!old_realpath || !new_realpath) return -EXDEV;
+    return my_rename(old_realpath, new_realpath, true);
+  }
+
   Process &p = myproc();
   Status<Entry> src_entry = LookupEntry(p, olddirfd, oldpath);
   if (!src_entry) return MakeCError(src_entry);
@@ -518,6 +532,13 @@ long usys_renameat2(int olddirfd, const char *oldpath, int newdirfd,
   bool replace = !(flags & RENAME_NOREPLACE);
   // TODO(amb): no flags are supported so far.
   if ((flags & ~RENAME_NOREPLACE) != 0) return -EINVAL;
+  const char *old_realpath = SHAOFS_REALPATH(oldpath);
+  const char *new_realpath = SHAOFS_REALPATH(newpath);
+  if (old_realpath || new_realpath) {
+    if (!old_realpath || !new_realpath) return -EXDEV;
+    return my_rename(old_realpath, new_realpath, replace);
+  }
+
   Process &p = myproc();
   Status<Entry> src_entry = LookupEntry(p, olddirfd, oldpath);
   if (!src_entry) return MakeCError(src_entry);
@@ -620,18 +641,21 @@ long AccessCheck(Inode &inode, mode_t mode) {
 }
 
 long usys_access(const char *pathname, int mode) {
+  if (const char* realpath = SHAOFS_REALPATH(pathname)) return my_access(realpath, mode);
   Status<std::shared_ptr<Inode>> tmp = LookupInode(myproc().get_fs(), pathname);
   if (!tmp) return MakeCError(tmp);
   return AccessCheck(*tmp->get(), mode);
 }
 
 long usys_faccessat(int dirfd, const char *pathname, int mode) {
+  if (const char* realpath = SHAOFS_REALPATH(pathname)) return my_access(realpath, mode);
   Status<std::shared_ptr<Inode>> tmp = LookupInode(myproc(), dirfd, pathname);
   if (!tmp) return MakeCError(tmp);
   return AccessCheck(*tmp->get(), mode);
 }
 
 long usys_faccessat2(int dirfd, const char *pathname, int mode, int flags) {
+  if (const char* realpath = SHAOFS_REALPATH(pathname)) return my_access(realpath, mode);
   bool chase_link = !(flags & kAtNoFollowLink);
   Status<std::shared_ptr<Inode>> tmp =
       LookupInode(myproc(), dirfd, pathname, chase_link);

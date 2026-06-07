@@ -1,6 +1,7 @@
 #pragma once
 #include "fs.h"
 #include "journal.h"
+#include "storage_volume.h"
 #include "generic_cache/objpool.h"
 #include "generic_cache/backend.h"
 #include "generic_cache/replace_policy.h"
@@ -133,7 +134,7 @@ class NVMeSSD : public Backend<BlockID, BlockData> {
 public:
     bool read(const BlockID& key, BlockData& value)
     {
-        return DMA_read_block(static_cast<void*>(value.data), key);
+        return shaofs_dma_read_block(static_cast<void*>(value.data), key);
     }
     bool write(const BlockID& key, BlockData const& value)
     {

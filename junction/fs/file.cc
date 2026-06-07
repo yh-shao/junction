@@ -10,6 +10,7 @@ extern "C" {
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #include "junction/base/finally.h"
@@ -39,7 +40,46 @@ constexpr size_t kOversizeRatio = 2;
 namespace junction {
 
 File::~File() {
-  if (ino_ && ino_->get_mode() == SHAOFS) my_close(ino_->get_inum());
+  if (ino_ && ino_->get_mode() == SHAOFS) {
+    file_clear_direct_read_hint(&shaofs_direct_read_hint_);
+    my_close(ino_->get_inum());
+  }
+}
+
+Status<void *> File::MMap(void *addr, size_t length, int prot, int flags,
+                          off_t off) {
+  if (!ino_ || ino_->get_mode() != SHAOFS) return MakeError(EINVAL);
+  if (type_ != FileType::kNormal) return MakeError(ENODEV);
+  if (!is_readable()) return MakeError(EACCES);
+  if (off < 0 || off % kPageSize != 0) return MakeError(EINVAL);
+  if (prot & (PROT_WRITE | PROT_EXEC)) return MakeError(EACCES);
+  if ((flags & MAP_ANONYMOUS) != 0) return MakeError(EINVAL);
+  if (length > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
+    return MakeError(EOVERFLOW);
+
+  int anon_flags = flags & ~MAP_SHARED;
+  Status<void *> mapped =
+      KernelMMap(addr, length, PROT_READ | PROT_WRITE, anon_flags);
+  if (!mapped) return MakeError(mapped);
+  if (*mapped != addr) {
+    KernelMUnmap(*mapped, length);
+    return MakeError(EEXIST);
+  }
+
+  ssize_t bytes = file_read(ino_->get_inum(), static_cast<char *>(*mapped), off,
+                            length);
+  if (bytes < 0) {
+    KernelMUnmap(*mapped, length);
+    return MakeError(EIO);
+  }
+
+  Status<void> protected_map = KernelMProtect(*mapped, length, prot);
+  if (!protected_map) {
+    KernelMUnmap(*mapped, length);
+    return MakeError(protected_map);
+  }
+
+  return *mapped;
 }
 
 namespace detail {
@@ -292,7 +332,7 @@ ssize_t usys_write(int fd, const void *buf, size_t len) {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     int inum = f->get_inode()->get_inum();
     bool direct = f->get_flags() & kFlagDirect;
-    f->get_shaofs_direct_read_hint()->valid = false;
+    file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
     bool append = f->get_flags() & O_APPEND;
     if (append && direct) f->get_off_ref() = my_lseek(inum, 0, SEEK_END, 0);
     return my_write(inum, buf, &f->get_off_ref(), len, direct, append);
@@ -617,7 +657,7 @@ ssize_t usys_pwrite64(int fd, const void *buf, size_t len, off_t offset) {
   {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     bool direct = f->get_flags() & kFlagDirect;
-    f->get_shaofs_direct_read_hint()->valid = false;
+    file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
     return my_write(f->get_inode()->get_inum(), buf, &offset, len, direct, false);
   }
 
@@ -778,6 +818,8 @@ long usys_getdents(unsigned int fd, void *dirp, unsigned int count) {
   FileTable &ftbl = myproc().get_file_table();
   File *f = ftbl.Get(fd);
   if (unlikely(!f)) return -EBADF;
+  if (f->get_inode() && f->get_inode()->get_mode() == SHAOFS)
+    return my_getdents(f->get_inode()->get_inum(), dirp, count, &f->get_off_ref(), false);
   Status<long> ret = f->GetDents({reinterpret_cast<std::byte *>(dirp), count},
                                  &f->get_off_ref());
   if (!ret) return MakeCError(ret);
@@ -788,6 +830,8 @@ long usys_getdents64(unsigned int fd, void *dirp, unsigned int count) {
   FileTable &ftbl = myproc().get_file_table();
   File *f = ftbl.Get(fd);
   if (unlikely(!f)) return -EBADF;
+  if (f->get_inode() && f->get_inode()->get_mode() == SHAOFS)
+    return my_getdents(f->get_inode()->get_inum(), dirp, count, &f->get_off_ref(), true);
   Status<long> ret = f->GetDents64({reinterpret_cast<std::byte *>(dirp), count},
                                    &f->get_off_ref());
   if (!ret) return MakeCError(ret);

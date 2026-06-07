@@ -543,3 +543,260 @@ int dir_delete_file_entry(int dir_inum, const char* name, int* inum, file_type_t
 
     return dir_delete_node_locked(dir_ih, dir_inum, name, index, node);
 }
+
+static int dir_insert_node_locked(const InodeHandle& dir_ih, int dir_inum, const char* name,
+                                  int inum, file_type_t type, DirIndex* index)
+{
+    uint64_t hash = dir_name_hash(name);
+    if (dir_index_find(index, name, hash)) return -EEXIST;
+
+    uint64_t target_offset;
+    bool reused_free_slot = false;
+    DirIndexNode* node = nullptr;
+
+    if (index->free_slots)
+    {
+        node = index->free_slots;
+        index->free_slots = node->free_next;
+        target_offset = node->offset;
+        reused_free_slot = true;
+    }
+    else
+    {
+        if (!dir_index_maybe_grow(index)) return -EIO;
+        node = dir_index_alloc_node(index);
+        if (unlikely(!node)) return -ENOMEM;
+
+        auto read_acc = dir_ih.read_access();
+        target_offset = read_acc->file_size;
+        node->offset = target_offset;
+    }
+
+    Dirent new_entry;
+    memset(&new_entry, 0, sizeof(new_entry));
+    new_entry.inum = inum;
+    new_entry.filetype = type;
+    strncpy(new_entry.name, name, NAMESIZ);
+    new_entry.name[NAMESIZ - 1] = '\0';
+
+    ssize_t written = file_write(dir_inum, (const char*)&new_entry, target_offset, sizeof(new_entry));
+    if (written != sizeof(new_entry))
+    {
+        if (reused_free_slot)
+        {
+            node->free_next = index->free_slots;
+            index->free_slots = node;
+        }
+        else dir_index_release_node(index, node);
+        return -EIO;
+    }
+
+    node->hash = hash;
+    node->inum = inum;
+    node->type = type;
+    strncpy(node->name, name, NAMESIZ);
+    node->name[NAMESIZ - 1] = '\0';
+    dir_index_insert_live(index, node);
+
+    {
+        auto write_acc = dir_ih.write_access();
+        mark_inode_metadata_dirty(&*write_acc);
+        write_acc.mark_dirty();
+    }
+    get_dentry_cache().put(DentryKey(dir_inum, name), {inum, type});
+    return 0;
+}
+
+static int dir_update_node_locked(const InodeHandle& dir_ih, int dir_inum, const char* name,
+                                  int inum, file_type_t type, DirIndexNode* node)
+{
+    Dirent new_entry;
+    memset(&new_entry, 0, sizeof(new_entry));
+    new_entry.inum = inum;
+    new_entry.filetype = type;
+    strncpy(new_entry.name, name, NAMESIZ);
+    new_entry.name[NAMESIZ - 1] = '\0';
+
+    ssize_t written = file_write(dir_inum, (const char*)&new_entry, node->offset, sizeof(new_entry));
+    if (written != sizeof(new_entry)) return -EIO;
+
+    node->inum = inum;
+    node->type = type;
+
+    {
+        auto write_acc = dir_ih.write_access();
+        mark_inode_metadata_dirty(&*write_acc);
+        write_acc.mark_dirty();
+    }
+    get_dentry_cache().put(DentryKey(dir_inum, name), {inum, type});
+    return 0;
+}
+
+static int dir_rename_node_locked(const InodeHandle& dir_ih, int dir_inum,
+                                  const char* old_name, const char* new_name,
+                                  DirIndex* index, DirIndexNode* node)
+{
+    Dirent new_entry;
+    memset(&new_entry, 0, sizeof(new_entry));
+    new_entry.inum = node->inum;
+    new_entry.filetype = node->type;
+    strncpy(new_entry.name, new_name, NAMESIZ);
+    new_entry.name[NAMESIZ - 1] = '\0';
+
+    ssize_t written = file_write(dir_inum, (const char*)&new_entry, node->offset, sizeof(new_entry));
+    if (written != sizeof(new_entry)) return -EIO;
+
+    dir_index_remove_live(index, node);
+    node->hash = dir_name_hash(new_name);
+    strncpy(node->name, new_name, NAMESIZ);
+    node->name[NAMESIZ - 1] = '\0';
+    dir_index_insert_live(index, node);
+
+    {
+        auto write_acc = dir_ih.write_access();
+        mark_inode_metadata_dirty(&*write_acc);
+        write_acc.mark_dirty();
+    }
+    get_dentry_cache().invalidate(DentryKey(dir_inum, old_name));
+    get_dentry_cache().put(DentryKey(dir_inum, new_name), {node->inum, node->type});
+    return 0;
+}
+
+static int dir_replace_entry_same_dir(const InodeHandle& dir_ih, int dir_inum,
+                                      const char* src_name, const char* dst_name,
+                                      bool replace,
+                                      int* src_inum, file_type_t* src_type,
+                                      int* replaced_inum, file_type_t* replaced_type)
+{
+    DirWriteGuard guard(dir_ih);
+    DirIndex* index = dir_ensure_index_locked(dir_inum, dir_ih);
+    if (unlikely(!index)) return -EIO;
+
+    DirIndexNode* src = dir_index_find(index, src_name, dir_name_hash(src_name));
+    if (!src) return -ENOENT;
+
+    if (src_inum) *src_inum = src->inum;
+    if (src_type) *src_type = src->type;
+
+    if (strncmp(src_name, dst_name, NAMESIZ) == 0)
+    {
+        if (replaced_inum) *replaced_inum = -1;
+        if (replaced_type) *replaced_type = UNKNOWN;
+        return 0;
+    }
+
+    DirIndexNode* dst = dir_index_find(index, dst_name, dir_name_hash(dst_name));
+    if (dst)
+    {
+        if (replaced_inum) *replaced_inum = dst->inum;
+        if (replaced_type) *replaced_type = dst->type;
+        if (!replace) return -EEXIST;
+        if (src->type == DIRECTORY && dst->type == DIRECTORY) return -EEXIST;
+        if (src->type == DIRECTORY && dst->type != DIRECTORY) return -ENOTDIR;
+        if (src->type != DIRECTORY && dst->type == DIRECTORY) return -EISDIR;
+        if (dst->inum == src->inum) return dir_delete_node_locked(dir_ih, dir_inum, src_name, index, src);
+        int ret = dir_update_node_locked(dir_ih, dir_inum, dst_name, src->inum, src->type, dst);
+        if (ret != 0) return ret;
+        ret = dir_delete_node_locked(dir_ih, dir_inum, src_name, index, src);
+        if (ret != 0) return ret;
+        return 0;
+    }
+
+    if (replaced_inum) *replaced_inum = -1;
+    if (replaced_type) *replaced_type = UNKNOWN;
+    return dir_rename_node_locked(dir_ih, dir_inum, src_name, dst_name, index, src);
+}
+
+static int dir_replace_entry_cross_dir(const InodeHandle& first_ih, int first_inum,
+                                       const InodeHandle& second_ih, int second_inum,
+                                       int src_dir_inum, const char* src_name,
+                                       int dst_dir_inum, const char* dst_name,
+                                       bool replace,
+                                       int* src_inum, file_type_t* src_type,
+                                       int* replaced_inum, file_type_t* replaced_type)
+{
+    DirWriteGuard first_guard(first_ih);
+    DirWriteGuard second_guard(second_ih);
+
+    const InodeHandle& src_ih = src_dir_inum == first_inum ? first_ih : second_ih;
+    const InodeHandle& dst_ih = dst_dir_inum == first_inum ? first_ih : second_ih;
+
+    DirIndex* src_index = dir_ensure_index_locked(src_dir_inum, src_ih);
+    if (unlikely(!src_index)) return -EIO;
+    DirIndex* dst_index = dir_ensure_index_locked(dst_dir_inum, dst_ih);
+    if (unlikely(!dst_index)) return -EIO;
+
+    DirIndexNode* src = dir_index_find(src_index, src_name, dir_name_hash(src_name));
+    if (!src) return -ENOENT;
+    if (src->type == DIRECTORY) return -EXDEV;
+
+    if (src_inum) *src_inum = src->inum;
+    if (src_type) *src_type = src->type;
+
+    DirIndexNode* dst = dir_index_find(dst_index, dst_name, dir_name_hash(dst_name));
+    if (dst)
+    {
+        if (replaced_inum) *replaced_inum = dst->inum;
+        if (replaced_type) *replaced_type = dst->type;
+        if (!replace) return -EEXIST;
+        if (src->type == DIRECTORY && dst->type == DIRECTORY) return -EEXIST;
+        if (src->type == DIRECTORY && dst->type != DIRECTORY) return -ENOTDIR;
+        if (src->type != DIRECTORY && dst->type == DIRECTORY) return -EISDIR;
+        if (dst->inum == src->inum) return dir_delete_node_locked(src_ih, src_dir_inum, src_name, src_index, src);
+        int ret = dir_update_node_locked(dst_ih, dst_dir_inum, dst_name, src->inum, src->type, dst);
+        if (ret != 0) return ret;
+        ret = dir_delete_node_locked(src_ih, src_dir_inum, src_name, src_index, src);
+        if (ret != 0) return ret;
+        return 0;
+    }
+
+    if (replaced_inum) *replaced_inum = -1;
+    if (replaced_type) *replaced_type = UNKNOWN;
+    int ret = dir_insert_node_locked(dst_ih, dst_dir_inum, dst_name, src->inum, src->type, dst_index);
+    if (ret != 0) return ret;
+    return dir_delete_node_locked(src_ih, src_dir_inum, src_name, src_index, src);
+}
+
+int dir_replace_entry(int src_dir_inum, const char* src_name,
+                      int dst_dir_inum, const char* dst_name,
+                      bool replace,
+                      int* src_inum, file_type_t* src_type,
+                      int* replaced_inum, file_type_t* replaced_type)
+{
+    if (src_inum) *src_inum = -1;
+    if (src_type) *src_type = UNKNOWN;
+    if (replaced_inum) *replaced_inum = -1;
+    if (replaced_type) *replaced_type = UNKNOWN;
+
+    InodeHandle src_ih = ic_get_inode(src_dir_inum);
+    InodeHandle dst_ih = ic_get_inode(dst_dir_inum);
+    if (!src_ih || !dst_ih) return -ENOENT;
+
+    if (src_dir_inum == dst_dir_inum)
+        return dir_replace_entry_same_dir(src_ih, src_dir_inum, src_name, dst_name, replace,
+                                          src_inum, src_type, replaced_inum, replaced_type);
+
+    if (src_dir_inum < dst_dir_inum)
+        return dir_replace_entry_cross_dir(src_ih, src_dir_inum, dst_ih, dst_dir_inum,
+                                           src_dir_inum, src_name, dst_dir_inum, dst_name, replace,
+                                           src_inum, src_type, replaced_inum, replaced_type);
+
+    return dir_replace_entry_cross_dir(dst_ih, dst_dir_inum, src_ih, src_dir_inum,
+                                       src_dir_inum, src_name, dst_dir_inum, dst_name, replace,
+                                       src_inum, src_type, replaced_inum, replaced_type);
+}
+
+ssize_t dir_read_dirents(int dir_inum, void* buf, off_t offset, size_t len)
+{
+    InodeHandle dir_ih = ic_get_inode(dir_inum);
+    if (!dir_ih) return -ENOENT;
+
+    {
+        auto acc = dir_ih.read_access();
+        if (!acc->used) return -ENOENT;
+        if (acc->type != DIRECTORY) return -ENOTDIR;
+    }
+
+    DirReadGuard rguard(dir_ih);
+    return file_read(dir_inum, static_cast<char*>(buf), offset, len);
+}

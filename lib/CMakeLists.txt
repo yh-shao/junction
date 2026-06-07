@@ -10,6 +10,7 @@ ProcessorCount(NPROC)
 ExternalProject_Add(caladan_src
   SOURCE_DIR ${CALADAN_PATH}
   CONFIGURE_COMMAND ""
+  BUILD_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} CXX=${CMAKE_CXX_COMPILER} make
   INSTALL_COMMAND ""
   BUILD_IN_SOURCE 1
   BUILD_ALWAYS 1
@@ -42,7 +43,7 @@ endif()
 
 set(ENV{ROOT_PATH} ${CALADAN_PATH})
 execute_process(
-  COMMAND make --no-print-directory -C ${CALADAN_PATH} ./spdk/isa-l/.libs/pkgconfig/libisal.pc
+  COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} CXX=${CMAKE_CXX_COMPILER} make --no-print-directory -C ${CALADAN_PATH} ./spdk/isa-l/.libs/pkgconfig/libisal.pc
   RESULT_VARIABLE CALADAN_ISAL_PC_RESULT
 )
 if(NOT CALADAN_ISAL_PC_RESULT EQUAL 0)
@@ -77,6 +78,7 @@ target_link_options(caladan_runtime INTERFACE "${CALADAN_RUNTIME_LDFLAGS}")
 ExternalProject_Add(caladan_shim_src
   SOURCE_DIR ${CALADAN_PATH}/shim
   CONFIGURE_COMMAND ""
+  BUILD_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} CXX=${CMAKE_CXX_COMPILER} make
   INSTALL_COMMAND ""
   BUILD_IN_SOURCE 1
   BUILD_ALWAYS 1

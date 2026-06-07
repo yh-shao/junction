@@ -2,6 +2,7 @@
 #include "fs.h"
 #include "blockCache.h"
 #include "journal.h"
+#include "storage_volume.h"
 
 int core_to_group[NCPU];   // 每个 core 从哪个 group 中分配空闲块
 GroupDescExt* group_info;
@@ -37,7 +38,7 @@ void init_group()
 	memset(core_to_group, -1, NCPU * sizeof(int));
 
     GroupDescriptor* disk_gdt = new GroupDescriptor[sb.group_num]();
-    storage_read_obj(disk_gdt, sb.group_num * sizeof(GroupDescriptor), sb.gdt_blockstart, 0);
+    shaofs_storage_read_obj(disk_gdt, sb.group_num * sizeof(GroupDescriptor), sb.gdt_blockstart, 0);
 
 	group_info = new GroupDescExt[sb.group_num];
 	for (uint32_t i = 0; i < sb.group_num; i++) 
@@ -50,6 +51,10 @@ void init_group()
         group_info[i].runtime_flags     = 0;
         group_info[i].bitmap_lba        = group_bitmap_lba(i);
         group_info[i].data_start_lba    = group_data_startlba(i);
+        group_info[i].disk_id           = shaofs_volume_group_disk(i);
+        group_info[i].local_group_id    = 0;
+        if (group_info[i].disk_id < sb.disk_count)
+            group_info[i].local_group_id = i - sb.disks[group_info[i].disk_id].group_start;
 
         if (group_info[i].next_free_hint >= DATABLOCKS_PERGROUP) group_info[i].next_free_hint = 0;
         if (group_info[i].free_blocks_count > DATABLOCKS_PERGROUP) 
@@ -83,35 +88,47 @@ bool set_newgroup(unsigned int coreid)
 
 	static volatile unsigned int group_cursor = 0;
     unsigned int start_idx = __atomic_fetch_add(&group_cursor, 1, __ATOMIC_RELAXED);
+    unsigned int disk_count = shaofs_volume_disk_count();
+    if (disk_count == 0) disk_count = 1;
     
-	for (unsigned int i = 0; i < sb.group_num; i++)
+	for (unsigned int disk_scan = 0; disk_scan < disk_count; disk_scan++)
 	{
-		unsigned int gid = (start_idx + i) % sb.group_num;
-        if (__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) == 0) continue;     // free_blocks_count 这里只作为 hint 使用，不加锁
+        unsigned int target_disk = (coreid + start_idx + disk_scan) % disk_count;
+        for (unsigned int i = 0; i < sb.group_num; i++)
+        {
+            unsigned int gid = (start_idx + i) % sb.group_num;
+            if (group_info[gid].disk_id != target_disk) continue;
+            if (__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) == 0) continue;     // free_blocks_count 这里只作为 hint 使用，不加锁
 
-		if (!bitmap_atomic_test_and_set(gmap, gid))       // claim 成功
-		{
-            if (unlikely(__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) == 0))   // 再快速确认一次，避免 claim 到已经耗尽的组
+            if (!bitmap_atomic_test_and_set(gmap, gid))       // claim 成功
             {
-                bitmap_atomic_clear(gmap, gid);
-                continue;
+                if (unlikely(__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) == 0))   // 再快速确认一次，避免 claim 到已经耗尽的组
+                {
+                    bitmap_atomic_clear(gmap, gid);
+                    continue;
+                }
+                
+                __atomic_fetch_add(&group_info[gid].owner_count, 1, __ATOMIC_SEQ_CST);
+                core_to_group[coreid] = gid;
+                return true;
             }
-            
-            __atomic_fetch_add(&group_info[gid].owner_count, 1, __ATOMIC_SEQ_CST);
-			core_to_group[coreid] = gid;
-			return true;
-		}
+        }
 	}   
 
     // 当前所有有空间的 group 都被别人独占了，fallback 为“共享”模式：只要有空间的组就凑合用，不抢 group 独占权了
-    for (unsigned int i = 0; i < sb.group_num; i++)
+    for (unsigned int disk_scan = 0; disk_scan < disk_count; disk_scan++)
     {
-        unsigned int gid = (start_idx + i) % sb.group_num;
-        if (__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) > 0) 
+        unsigned int target_disk = (coreid + start_idx + disk_scan) % disk_count;
+        for (unsigned int i = 0; i < sb.group_num; i++)
         {
-            __atomic_fetch_add(&group_info[gid].owner_count, 1, __ATOMIC_SEQ_CST);
-            core_to_group[coreid] = gid;
-            return true;
+            unsigned int gid = (start_idx + i) % sb.group_num;
+            if (group_info[gid].disk_id != target_disk) continue;
+            if (__atomic_load_n(&group_info[gid].free_blocks_count, __ATOMIC_RELAXED) > 0) 
+            {
+                __atomic_fetch_add(&group_info[gid].owner_count, 1, __ATOMIC_SEQ_CST);
+                core_to_group[coreid] = gid;
+                return true;
+            }
         }
     }
 

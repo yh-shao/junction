@@ -13,7 +13,9 @@ struct alignas(64) GroupDescExt {
     BlockID    bitmap_lba;                   // 该 group 的 bitmap 起始块
     BlockID    data_start_lba;               // 该 group 的第一个数据块
     uint32_t   group_id;                     // group 编号，便于调试
-    GroupDescExt() : free_blocks_count(0), next_free_hint(0), flags(0), owner_count(0), runtime_flags(0), bitmap_lba(0), data_start_lba(0), group_id(0) { spin_lock_init(&lock); }  // 初始值
+    uint32_t   disk_id;                      // v2 多盘模式下该 group 所属的盘
+    uint32_t   local_group_id;               // 该盘内的相对 group 编号
+    GroupDescExt() : free_blocks_count(0), next_free_hint(0), flags(0), owner_count(0), runtime_flags(0), bitmap_lba(0), data_start_lba(0), group_id(0), disk_id(0), local_group_id(0) { spin_lock_init(&lock); }  // 初始值
 };
 extern GroupDescExt* group_info;
 

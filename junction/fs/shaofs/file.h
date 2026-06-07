@@ -20,11 +20,15 @@ void final_flush();
 struct DirectReadHint {
     bool valid;
     int inum;
+    void* inode_handle;
     uint32_t extent_count;
     uint64_t file_size;
     uint64_t inode_dirty_seq;
     iExtent extents[DIRECT_READ_HINT_MAX_EXTENTS];
+    uint32_t disk_ids[DIRECT_READ_HINT_MAX_EXTENTS];
+    uint32_t native_blocks_per_fs_block[DIRECT_READ_HINT_MAX_EXTENTS];
+    uint64_t native_lba_starts[DIRECT_READ_HINT_MAX_EXTENTS];
 };
 bool file_prepare_direct_read_hint(int inum, DirectReadHint* hint);
+void file_clear_direct_read_hint(DirectReadHint* hint);
 ssize_t file_read_direct_hint(DirectReadHint* hint, char* buf, off_t offset, size_t len);
-void init_file_io();

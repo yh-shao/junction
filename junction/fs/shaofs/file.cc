@@ -8,9 +8,11 @@
 #include "group.h"
 #include "dsa.h"
 #include "journal.h"
+#include "storage_volume.h"
 #include <cstdint>
 #include <cstdlib>
 #include <algorithm>
+#include <new>
 extern "C" {
 #include "runtime/runtime.h"
 #include "runtime/storage.h"
@@ -22,97 +24,6 @@ static inline bool user_dma_request_ok(const void* buf, off_t offset, size_t len
 }
 
 static constexpr size_t kFileBatchCopyMin = 64 * 1024;
-static constexpr size_t kDirectCleanReadMinBytes = kFileBatchCopyMin;
-static constexpr uint32_t kReadBounceSlotBlocks = 256;
-static constexpr uint32_t kReadBounceSlotCount = 64;
-
-struct ReadBounceSlot {
-    volatile int busy;
-    char* data;
-};
-
-static ReadBounceSlot read_bounce_slots[kReadBounceSlotCount];
-static char* read_bounce_region;
-static bool read_bounce_ready;
-
-static uint32_t parse_u32_env(const char* name, uint32_t fallback)
-{
-    const char* value = getenv(name);
-    if (!value || *value == '\0') return fallback;
-
-    char* end = nullptr;
-    unsigned long parsed = strtoul(value, &end, 0);
-    if (end == value || *end != '\0' || parsed == 0 || parsed > UINT32_MAX) return fallback;
-    return static_cast<uint32_t>(parsed);
-}
-
-void init_file_io()
-{
-    if (read_bounce_ready) return;
-
-    uint32_t slots = parse_u32_env("SHAOFS_READ_BOUNCE_SLOTS", kReadBounceSlotCount);
-    slots = std::min(slots, kReadBounceSlotCount);
-    size_t bytes = static_cast<size_t>(kReadBounceSlotBlocks) * BLOCK_SIZE * slots;
-
-    read_bounce_region = static_cast<char*>(spdk_dma_zmalloc(bytes, BLOCK_SIZE, nullptr));
-    if (!read_bounce_region)
-    {
-        log_warn("[shaofs] read bounce pool allocation failed; buffered reads will use BlockCache path");
-        return;
-    }
-
-    for (uint32_t i = 0; i < slots; i++)
-    {
-        read_bounce_slots[i].busy = 0;
-        read_bounce_slots[i].data = read_bounce_region + static_cast<size_t>(i) * kReadBounceSlotBlocks * BLOCK_SIZE;
-    }
-    for (uint32_t i = slots; i < kReadBounceSlotCount; i++)
-    {
-        read_bounce_slots[i].busy = 1;
-        read_bounce_slots[i].data = nullptr;
-    }
-    read_bounce_ready = true;
-    log_info("[shaofs] read bounce pool initialized: slots=%u slot_size=%uKB", slots, (kReadBounceSlotBlocks * BLOCK_SIZE) / 1024);
-}
-
-class ReadBounceGuard {
-    ReadBounceSlot* slot_;
-
-public:
-    explicit ReadBounceGuard(bool enabled) : slot_(nullptr)
-    {
-        if (unlikely(!enabled || !read_bounce_ready)) return;
-
-        unsigned int cpu;
-        {
-            kguard k;
-            cpu = k->curr_cpu;
-        }
-        uint32_t start = cpu % kReadBounceSlotCount;
-        while (true)
-        {
-            for (uint32_t i = 0; i < kReadBounceSlotCount; i++)
-            {
-                ReadBounceSlot* candidate = &read_bounce_slots[(start + i) % kReadBounceSlotCount];
-                int expected = 0;
-                if (__atomic_compare_exchange_n(&candidate->busy, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                {
-                    slot_ = candidate;
-                    return;
-                }
-            }
-            thread_yield();
-        }
-    }
-
-    ~ReadBounceGuard()
-    {
-        if (slot_) __atomic_store_n(&slot_->busy, 0, __ATOMIC_RELEASE);
-    }
-
-    explicit operator bool() const { return slot_ != nullptr; }
-    char* data() const { return slot_->data; }
-};
 
 static inline void mark_inode_data_cache_dirty(MInode* inode, uint64_t start, uint64_t end)
 {
@@ -171,101 +82,6 @@ static inline void copy_to_cached_block(MInode* inode, BlockHandle& bh, const Ca
     dsa_copy_ex(block_write_acc->data + op.block_offset, op.src, op.len, SHAOFS_DSA_WRITE_FROM_USER);
     mark_cached_block_written(bh, op.mark_valid, op.dirty_mode);
     mark_inode_data_cache_dirty(inode, op.file_offset, op.file_offset + op.len);
-}
-
-static inline bool direct_clean_read_worthwhile(uint64_t aligned_clean_len)
-{
-    return aligned_clean_len >= kDirectCleanReadMinBytes;
-}
-
-static inline bool direct_clean_read_allowed(uint64_t aligned_clean_len, BlockID first_phys_blk)
-{
-    if (direct_clean_read_worthwhile(aligned_clean_len)) return true;
-    return first_phys_blk == INVALID_BLOCK_ID || !bc_is_cached_valid(first_phys_blk);
-}
-
-static ssize_t file_read_direct_clean(int inum, char* buf, off_t offset, size_t len)
-{
-
-    if (len == 0) return 0;
-    if (unlikely(offset < 0 || (static_cast<uint64_t>(offset) & (BLOCK_SIZE - 1)) != 0)) return 0;
-
-    InodeHandle ih = ic_get_inode(inum);
-    if (unlikely(!ih)) return -1;
-
-    auto read_acc = ih.read_access();
-    MInode* inode = const_cast<MInode*>(&(*read_acc));
-    if (unlikely(!read_acc->used)) return -1;
-    if (read_acc->type != REGULAR) return 0;
-    if (static_cast<uint64_t>(offset) >= read_acc->file_size) return 0;
-
-    uint64_t available = read_acc->file_size - static_cast<uint64_t>(offset);
-    uint64_t target_len = MIN(static_cast<uint64_t>(len), available);
-    if (atomic_read(&inode->has_dirty_data_cache))
-    {
-        SpinGuardNP dirty_g(&inode->dirty_lock);
-        if (atomic_read(&inode->has_dirty_data_cache))
-        {
-            if (inode->dirty_data_start <= static_cast<uint64_t>(offset)) return 0;
-            target_len = MIN(target_len, inode->dirty_data_start - static_cast<uint64_t>(offset));
-        }
-    }
-    target_len &= ~(static_cast<uint64_t>(BLOCK_SIZE) - 1);
-    if (target_len == 0) return 0;
-
-    iExtent first_ext = {};
-    BlockID first_phys_blk = INVALID_BLOCK_ID;
-    uint64_t first_logical_blk = static_cast<uint64_t>(offset) / BLOCK_SIZE;
-    if (inode_lookup_extent_locked(inode, first_logical_blk, &first_ext))
-        first_phys_blk = first_ext.physical_start + (first_logical_blk - first_ext.logical_start);
-    if (!direct_clean_read_allowed(target_len, first_phys_blk)) return 0;
-
-    bool user_dma = user_dma_request_ok(buf, offset, target_len);
-    ReadBounceGuard bounce(!user_dma);
-    if (!user_dma && !bounce) return 0;
-
-    uint64_t bytes_read = 0;
-    while (bytes_read < target_len)
-    {
-        uint64_t current_offset = static_cast<uint64_t>(offset) + bytes_read;
-        uint64_t logical_blk = current_offset / BLOCK_SIZE;
-        uint64_t request_blocks = (target_len - bytes_read) / BLOCK_SIZE;
-
-        iExtent ext = {};
-        if (!inode_lookup_extent_locked(inode, logical_blk, &ext))
-        {
-            memset(buf + bytes_read, 0, BLOCK_SIZE);
-            bytes_read += BLOCK_SIZE;
-            continue;
-        }
-
-        uint64_t extent_offset = logical_blk - ext.logical_start;
-        uint64_t run_blocks = MIN(request_blocks, static_cast<uint64_t>(ext.block_count) - extent_offset);
-        run_blocks = MIN(run_blocks, static_cast<uint64_t>(kReadBounceSlotBlocks));
-        BlockID run_start = ext.physical_start + extent_offset;
-        size_t run_bytes = run_blocks * BLOCK_SIZE;
-
-        char* dst = buf + bytes_read;
-        if (user_dma)
-        {
-            if (storage_read_aligned(dst, run_start, run_blocks) != 0)
-            {
-                if (bytes_read == 0) return 0;
-                break;
-            }
-        }
-        else
-        {
-            if (storage_read_aligned(bounce.data(), run_start, run_blocks) != 0)
-            {
-                if (bytes_read == 0) return 0;
-                break;
-            }
-            dsa_copy_ex(dst, bounce.data(), run_bytes, SHAOFS_DSA_READ_TO_USER);
-        }
-        bytes_read += run_bytes;
-    }
-    return bytes_read;
 }
 
 // 释放 inode 持有的所有数据块（direct + indirect extents）。调用前必须持有 inode 写锁。
@@ -530,19 +346,7 @@ static ssize_t file_read_batch(int inum, char* buf, off_t offset, size_t len)
 
 ssize_t file_read(int inum, char* buf, off_t offset, size_t len)
 {
-    if (len >= kFileBatchCopyMin)
-    {
-        ssize_t direct = file_read_direct_clean(inum, buf, offset, len);
-        if (direct < 0 || len == 0) return direct;
-        if (direct > 0)
-        {
-            if (static_cast<size_t>(direct) == len) return direct;
-            ssize_t tail = file_read_batch(inum, buf + direct, offset + direct, len - direct);
-            if (tail < 0) return direct;
-            return direct + tail;
-        }
-        return file_read_batch(inum, buf, offset, len);
-    }
+    if (len >= kFileBatchCopyMin) return file_read_batch(inum, buf, offset, len);
     return file_read_blockwise(inum, buf, offset, len);
 }
 
@@ -958,7 +762,7 @@ ssize_t file_read_direct(int inum, char* buf, off_t offset, size_t len)
             char* dst = buf + bytes_read;
             if (atomic_read(&ih.get_entry()->data.has_dirty_data_cache) && !bc_flush_block(phys_blk)) break;  // 若该块在 cache 中且为脏，先刷盘保证 Direct I/O 能读到最新数据
 
-            if (storage_read_aligned(dst, phys_blk, copy_len / BLOCK_SIZE) != 0) break;
+            if (shaofs_storage_read_aligned(dst, phys_blk, copy_len / BLOCK_SIZE) != 0) break;
         }
 
         bytes_read += copy_len;
@@ -967,27 +771,67 @@ ssize_t file_read_direct(int inum, char* buf, off_t offset, size_t len)
     return bytes_read;
 }
 
+static bool direct_read_hint_append_extent(DirectReadHint* hint, const iExtent& src)
+{
+    uint64_t done = 0;
+    while (done < src.block_count)
+    {
+        uint64_t remaining = src.block_count - done;
+        uint32_t want = remaining > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining;
+        ShaoFSAlignedIOSpan io_span;
+        if (!shaofs_map_aligned_io_span(src.physical_start + done, want, &io_span)) return false;
+        if (io_span.fs_block_count == 0 || io_span.fs_block_count > remaining) return false;
+        if (hint->extent_count >= DIRECT_READ_HINT_MAX_EXTENTS) return false;
+
+        uint32_t idx = hint->extent_count++;
+        hint->extents[idx].logical_start = src.logical_start + done;
+        hint->extents[idx].physical_start = src.physical_start + done;
+        hint->extents[idx].block_count = io_span.fs_block_count;
+        hint->disk_ids[idx] = io_span.disk_id;
+        hint->native_blocks_per_fs_block[idx] = io_span.native_blocks_per_fs_block;
+        hint->native_lba_starts[idx] = io_span.native_lba;
+        done += io_span.fs_block_count;
+    }
+    return true;
+}
+
+static InodeHandle* direct_read_hint_inode_handle(DirectReadHint* hint)
+{
+    return static_cast<InodeHandle*>(hint->inode_handle);
+}
+
+void file_clear_direct_read_hint(DirectReadHint* hint)
+{
+    if (!hint) return;
+    hint->valid = false;
+    hint->extent_count = 0;
+    hint->file_size = 0;
+    hint->inode_dirty_seq = 0;
+    delete direct_read_hint_inode_handle(hint);
+    hint->inode_handle = nullptr;
+}
+
 bool file_prepare_direct_read_hint(int inum, DirectReadHint* hint)
 {
     if (!hint) return false;
     RuntimeFSBaseGuard g;
 
-    hint->valid = false;
+    file_clear_direct_read_hint(hint);
     hint->inum = inum;
-    hint->extent_count = 0;
-    hint->file_size = 0;
-    hint->inode_dirty_seq = 0;
 
     InodeHandle ih = ic_get_inode(inum);
     if (unlikely(!ih)) return false;
 
     auto read_acc = ih.read_access();
-    if (!read_acc->used || read_acc->valid_extent_count == 0 || read_acc->valid_extent_count > DIRECT_READ_HINT_MAX_EXTENTS) return false;
+    if (!read_acc->used || read_acc->valid_extent_count == 0) return false;
 
-    uint32_t hint_count = 0;
+    uint32_t source_count = 0;
     uint32_t direct_count = direct_extent_count(&*read_acc);
     for (uint32_t i = 0; i < direct_count; i++)
-        hint->extents[hint_count++] = read_acc->direct_extents[i];
+    {
+        if (!direct_read_hint_append_extent(hint, read_acc->direct_extents[i])) return false;
+        source_count++;
+    }
 
     if (uses_extent_tree(&*read_acc)) return false;
 
@@ -1000,14 +844,20 @@ bool file_prepare_direct_read_hint(int inum, DirectReadHint* hint)
         const iExtent* ind_exts = reinterpret_cast<const iExtent*>(ind_acc->data);
         uint32_t indirect_count = legacy_indirect_extent_count(&*read_acc);
         for (uint32_t i = 0; i < indirect_count; i++)
-            hint->extents[hint_count++] = ind_exts[i];
+        {
+            if (!direct_read_hint_append_extent(hint, ind_exts[i])) return false;
+            source_count++;
+        }
     }
 
-    if (hint_count != read_acc->valid_extent_count) return false;
+    if (source_count != read_acc->valid_extent_count) return false;
+
+    InodeHandle* pinned_inode = new (std::nothrow) InodeHandle(ih);
+    if (!pinned_inode) return false;
 
     hint->file_size = read_acc->file_size;
     hint->inode_dirty_seq = read_acc->inode_dirty_seq;
-    hint->extent_count = hint_count;
+    hint->inode_handle = pinned_inode;
     hint->valid = true;
     return true;
 }
@@ -1020,12 +870,13 @@ ssize_t file_read_direct_hint(DirectReadHint* hint, char* buf, off_t offset, siz
 
     RuntimeFSBaseGuard g;
 
-    InodeHandle ih = ic_get_inode(hint->inum);
-    if (unlikely(!ih))
+    InodeHandle* ih_ptr = direct_read_hint_inode_handle(hint);
+    if (unlikely(ih_ptr == nullptr || !*ih_ptr))
     {
-        hint->valid = false;
+        file_clear_direct_read_hint(hint);
         return file_read_direct(hint->inum, buf, offset, len);
     }
+    const InodeHandle& ih = *ih_ptr;
 
     bool metadata_stale = false;
     bool has_dirty_data = false;
@@ -1047,7 +898,7 @@ ssize_t file_read_direct_hint(DirectReadHint* hint, char* buf, off_t offset, siz
     }
     if (metadata_stale)
     {
-        hint->valid = false;
+        file_clear_direct_read_hint(hint);
         return file_read_direct(hint->inum, buf, offset, len);
     }
     if (has_dirty_data) return file_read_direct(hint->inum, buf, offset, len);
@@ -1063,19 +914,18 @@ ssize_t file_read_direct_hint(DirectReadHint* hint, char* buf, off_t offset, siz
         uint64_t request_remain = len - bytes_read;
         if (blk_offset != 0) break;
 
-        iExtent ext = {};
+        int ext_idx = -1;
         for (uint32_t i = 0; i < hint->extent_count; i++)
         {
             if (block_in_extent(logical_blk, hint->extents[i]))
             {
-                ext = hint->extents[i];
+                ext_idx = i;
                 break;
             }
         }
 
         uint64_t copy_len;
-        BlockID phys_blk;
-        if (ext.block_count == 0)
+        if (ext_idx < 0)
         {
             copy_len = MIN(BLOCK_SIZE, MIN(request_remain, actual_remain));
             memset(buf + bytes_read, 0, copy_len);
@@ -1083,14 +933,19 @@ ssize_t file_read_direct_hint(DirectReadHint* hint, char* buf, off_t offset, siz
             continue;
         }
 
-        uint64_t extent_blocks = ext.block_count - (logical_blk - ext.logical_start);
+        const iExtent& ext = hint->extents[ext_idx];
+        uint64_t extent_offset = logical_blk - ext.logical_start;
+        uint64_t extent_blocks = ext.block_count - extent_offset;
         uint64_t max_blocks = MIN(extent_blocks, MIN(request_remain, actual_remain) / BLOCK_SIZE);
         if (max_blocks == 0) break;
         copy_len = max_blocks * BLOCK_SIZE;
-        phys_blk = ext.physical_start + (logical_blk - ext.logical_start);
 
         char* dst = buf + bytes_read;
-        if (storage_read_aligned(dst, phys_blk, copy_len / BLOCK_SIZE) != 0) break;
+        uint32_t native_blocks_per_fs_block = hint->native_blocks_per_fs_block[ext_idx];
+        uint64_t native_count64 = max_blocks * native_blocks_per_fs_block;
+        if (native_blocks_per_fs_block == 0 || native_count64 > UINT32_MAX) break;
+        uint64_t native_lba = hint->native_lba_starts[ext_idx] + extent_offset * native_blocks_per_fs_block;
+        if (storage_read_aligned_dev(hint->disk_ids[ext_idx], dst, native_lba, (uint32_t)native_count64) != 0) break;
         bytes_read += copy_len;
     }
 
@@ -1171,14 +1026,14 @@ ssize_t file_readv_direct(int inum, const struct iovec* iov, int iovcnt, off_t o
     if (scalar_fallback) return file_readv_direct_scalar(inum, iov, iovcnt, offset);
     if (req_nr == 0) return file_readv_direct_scalar(inum, iov, iovcnt, offset);
     
-    if (storage_read_aligned_batch(reqs, req_nr) != 0) return -EIO;
+    if (shaofs_storage_read_aligned_batch(reqs, req_nr) != 0) return -EIO;
     return total_len;
 }
 
 static bool direct_write_one_block_locked(const char* src, BlockID phys_blk, uint32_t block_count, const char* log_prefix)
 {
     (void)bc_flush_block(phys_blk);
-    if (storage_write_user_dma(src, phys_blk, block_count) != 0)
+    if (shaofs_storage_write_user_dma(src, phys_blk, block_count) != 0)
     {
         log_err("[%s] Failed to write to physical block %lu", log_prefix, phys_blk);
         return false;

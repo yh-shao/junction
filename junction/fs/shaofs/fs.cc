@@ -5,6 +5,7 @@
 #include "journal.h"
 #include "file.h"
 #include "blockCache.h"
+#include "storage_volume.h"
 extern "C" {
 #include "runtime/runtime.h"
 }
@@ -39,8 +40,18 @@ void print_SuperBlock(const SuperBlock& sb)
 
 void init_meta()
 {
-    storage_read_obj(&sb, sizeof(SuperBlock), SUPERBLOCK_LOCATION, 0);
+    if (!shaofs_read_primary_superblock(&sb))
+    {
+        log_err("[init_meta] failed to read primary ShaoFS superblock");
+        exit(1);
+    }
     print_SuperBlock(sb);
+
+    if (!shaofs_volume_init_from_superblock(sb))
+    {
+        log_err("[init_meta] failed to initialize ShaoFS volume mapping");
+        exit(1);
+    }
 
     journal_init();
     if (!journal_recover())
@@ -56,14 +67,13 @@ void init_meta()
         exit(1);
     }
     imap = new unsigned long[BITMAP_LONG_SIZE(sb.inode_num)]();
-    storage_read_obj(imap, BITMAP_LONG_SIZE(sb.inode_num) * sizeof(unsigned long), sb.imap_blockstart, 0);
+    shaofs_storage_read_obj(imap, BITMAP_LONG_SIZE(sb.inode_num) * sizeof(unsigned long), sb.imap_blockstart, 0);
 
     gmap = new unsigned long[BITMAP_LONG_SIZE(sb.group_num)]();
 
     journal_build_metadata_map();
 
     init_group();
-    init_file_io();
     bc_start_writeback();
 
 #if IO_PREEMPT

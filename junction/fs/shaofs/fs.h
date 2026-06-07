@@ -2,6 +2,7 @@
 #include "utili.h"
 
 #define SHAOFS                  517
+#define FSMAGIC                 0x0517
 #define MYPREFIX                "FSHAO"
 #define MYPREFIX_LEN            (sizeof(MYPREFIX) - 1)   // 不包括末尾的 \0，值为 6
 
@@ -22,6 +23,11 @@ typedef uint64_t BlockID;
 
 #define SUPERBLOCK_LOCATION     0
 #define SUPERBLOCK_NUM          1
+
+#define SHAOFS_FORMAT_VERSION   2
+#define SHAOFS_MAX_DISKS        8
+#define SHAOFS_UUID_BYTES       16
+#define SHAOFS_DISK_NAME_LEN    32
 
 #define ROOT_INO                0                   // 根结点对应的 inode
 
@@ -49,6 +55,30 @@ typedef enum {
 } file_type_t;
 
 typedef struct {
+    uint32_t       disk_id;
+    uint32_t       flags;
+    uint64_t       local_blocknum;
+    BlockID        local_group_start;
+    uint32_t       group_start;
+    uint32_t       group_count;
+    BlockID        journal_local_start;
+    uint64_t       reserved[2];
+    char           pci_addr[SHAOFS_DISK_NAME_LEN];
+} ShaoFSDiskEntry;
+static_assert(sizeof(ShaoFSDiskEntry) == 88);
+
+typedef struct {
+    uint32_t       magic_number;
+    uint32_t       format_version;
+    uint8_t        fs_uuid[SHAOFS_UUID_BYTES];
+    uint32_t       disk_id;
+    uint32_t       disk_count;
+    uint64_t       local_blocknum;
+    uint64_t       reserved[7];
+} ShaoFSDiskHeader;
+static_assert(sizeof(ShaoFSDiskHeader) == 96);
+
+typedef struct {
     uint32_t       magic_number;                 // FSMAGIC=0x0517
     uint32_t       block_size;                   // 每块（LBA）的大小（B）
     uint64_t       total_blocknum;               // 总块数
@@ -74,7 +104,15 @@ typedef struct {
     uint64_t       journal_blocknum;             // Journal 区域块数
 
     uint32_t       root_inode;                   // root 目录对应的 inode 号
+
+    uint32_t       format_version;               // 0 表示旧 v1 单盘格式；2 表示包含 disk table 的 v2 格式
+    uint32_t       disk_count;                   // v1/旧盘为 0，运行时按 1 处理
+    uint32_t       primary_disk_id;
+    uint32_t       disk_table_entry_size;
+    uint8_t        fs_uuid[SHAOFS_UUID_BYTES];
+    ShaoFSDiskEntry disks[SHAOFS_MAX_DISKS];
 } SuperBlock;
+static_assert(sizeof(SuperBlock) <= BLOCK_SIZE);
 
 typedef struct {
     uint32_t free_blocks_count; // 该组中当前空闲的数据块总数

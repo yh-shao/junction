@@ -25,3 +25,9 @@ int dir_add_entry(int dir_inum, const char* name, int inum, file_type_t type);
 int dir_delete_entry(int dir_inum, const char* name);
 int dir_delete_stale_entry(int dir_inum, const char* name);
 int dir_delete_file_entry(int dir_inum, const char* name, int* inum, file_type_t* type);
+int dir_replace_entry(int src_dir_inum, const char* src_name,
+                      int dst_dir_inum, const char* dst_name,
+                      bool replace,
+                      int* src_inum, file_type_t* src_type,
+                      int* replaced_inum, file_type_t* replaced_type);
+ssize_t dir_read_dirents(int dir_inum, void* buf, off_t offset, size_t len);
