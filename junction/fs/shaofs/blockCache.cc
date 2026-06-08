@@ -18,6 +18,7 @@ static constexpr uint32_t kWritebackBatchMax = 32;
 static constexpr uint32_t kWritebackWorkerCount = 4;
 static constexpr uint32_t kWritebackIdleSleepUs = 100;
 static constexpr uint32_t kWritebackFullDrainRounds = 16;
+static constexpr uint32_t kCachePressureYieldRetries = 8;
 
 struct WritebackItem {
     BlockID block;
@@ -39,6 +40,8 @@ static WritebackQueue wbq;
 static volatile int wbq_initialized;
 static volatile uint64_t global_dirty_gen;
 static volatile uint64_t wbq_dropped;
+
+static void drain_writeback_queue_once();
 
 static inline void wbq_init_once()
 {
@@ -164,10 +167,26 @@ void init_block_cache(size_t capacity, size_t shard_num)
 
 BlockHandle bc_get_handle(BlockID id, bool fetch_on_miss)
 {
-    return get_block_cache().getHandle(id, fetch_on_miss);
+    BlockHandle h = get_block_cache().getHandle(id, fetch_on_miss);
+    if (likely(h)) return h;
+
+    for (uint32_t i = 0; i < kCachePressureYieldRetries; i++)
+    {
+        drain_writeback_queue_once();
+        thread_yield();
+        h = get_block_cache().getHandle(id, fetch_on_miss);
+        if (likely(h)) return h;
+    }
+
+    return h;
 }
 
 BlockHandle bc_get_handle(BlockID id) { return bc_get_handle(id, true); }
+
+size_t bc_shard_capacity()
+{
+    return get_block_cache().get_shard_capacity();
+}
 
 bool bc_flush_block(BlockID id)
 {

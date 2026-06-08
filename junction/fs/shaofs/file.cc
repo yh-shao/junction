@@ -25,6 +25,14 @@ static inline bool user_dma_request_ok(const void* buf, off_t offset, size_t len
 
 static constexpr size_t kFileBatchCopyMin = 64 * 1024;
 
+static inline size_t file_cache_batch_limit()
+{
+    size_t shard_cap = bc_shard_capacity();
+    size_t limit = shard_cap / 4;
+    if (limit == 0) limit = 1;
+    return MIN(limit, (size_t)dsa_batch_task_num);
+}
+
 static inline void mark_inode_data_cache_dirty(MInode* inode, uint64_t start, uint64_t end)
 {
     if (end <= start) return;
@@ -82,6 +90,91 @@ static inline void copy_to_cached_block(MInode* inode, BlockHandle& bh, const Ca
     dsa_copy_ex(block_write_acc->data + op.block_offset, op.src, op.len, SHAOFS_DSA_WRITE_FROM_USER);
     mark_cached_block_written(bh, op.mark_valid, op.dirty_mode);
     mark_inode_data_cache_dirty(inode, op.file_offset, op.file_offset + op.len);
+}
+
+static bool read_uncached_data_block(BlockID phys_blk, char* dst, uint64_t block_offset, size_t len, const char* log_prefix)
+{
+    int rc;
+    if (block_offset == 0 && len == BLOCK_SIZE)
+        rc = shaofs_storage_read(dst, phys_blk, 1);
+    else
+        rc = shaofs_storage_read_obj(dst, len, phys_blk, static_cast<off_t>(block_offset));
+
+    if (unlikely(rc != 0))
+    {
+        log_err("[%s] Failed to read physical block %lu without cache, rc=%d", log_prefix, phys_blk, rc);
+        return false;
+    }
+    return true;
+}
+
+static bool write_uncached_regular_block(MInode* inode, BlockID phys_blk, bool is_new_block, const CachedWriteOp& op, const char* log_prefix)
+{
+    if (inode->type != REGULAR) return false;
+
+    int rc;
+    if (op.block_offset == 0 && op.len == BLOCK_SIZE)
+    {
+        rc = shaofs_storage_write(op.src, phys_blk, 1);
+    }
+    else
+    {
+        char block[BLOCK_SIZE];
+        if (is_new_block)
+            memset(block, 0, sizeof(block));
+        else if (!read_uncached_data_block(phys_blk, block, 0, BLOCK_SIZE, log_prefix))
+            return false;
+
+        memcpy(block + op.block_offset, op.src, op.len);
+        rc = shaofs_storage_write(block, phys_blk, 1);
+    }
+
+    if (unlikely(rc != 0))
+    {
+        log_err("[%s] Failed to write physical block %lu without cache, rc=%d", log_prefix, phys_blk, rc);
+        return false;
+    }
+
+    bc_invalidate_block(phys_blk);
+    return true;
+}
+
+static ssize_t write_uncached_regular_full_blocks_locked(MInode* inode,
+                                                         const BlockID* blocks,
+                                                         const char* buf,
+                                                         uint64_t offset,
+                                                         size_t block_count,
+                                                         const char* log_prefix)
+{
+    if (inode->type != REGULAR) return 0;
+
+    size_t bytes_written = 0;
+    for (size_t i = 0; i < block_count; i++)
+    {
+        uint64_t file_offset = offset + i * BLOCK_SIZE;
+        CachedWriteOp op = {
+            .block_offset = 0,
+            .src = buf + i * BLOCK_SIZE,
+            .len = BLOCK_SIZE,
+            .file_offset = file_offset,
+            .zero_full_block = false,
+            .mark_valid = true,
+            .dirty_mode = CachedWriteDirtyMode::kNormal,
+        };
+
+        bool new_logical_block = file_offset >= inode->file_size;
+        if (!write_uncached_regular_block(inode, blocks[i], new_logical_block, op, log_prefix))
+            break;
+
+        bytes_written += BLOCK_SIZE;
+        uint64_t new_end_pos = offset + bytes_written;
+        if (new_end_pos > inode->file_size)
+        {
+            inode->file_size = new_end_pos;
+            mark_inode_metadata_dirty(inode);
+        }
+    }
+    return bytes_written;
 }
 
 // 释放 inode 持有的所有数据块（direct + indirect extents）。调用前必须持有 inode 写锁。
@@ -258,10 +351,10 @@ static ssize_t file_read_blockwise(int inum, char* buf, off_t offset, size_t len
                 BlockHandle bh = bc_get_handle(phys_blk);
                 if (unlikely(!bh)) 
                 {
-                    log_err("[file_read] Failed to read physical block %lu", phys_blk);
-                    break; // 底层 I/O 硬件级错误，返回目前已成功读取的字节数
+                    if (!read_uncached_data_block(phys_blk, buf + bytes_read, blk_offset, copy_len, "file_read"))
+                        break;
                 }
-
+                else
                 {
                     auto block_read_acc = bh.read_access();     // 获取这一个物理块的共享读锁
                     // dsa_copy(buf + bytes_read, block_read_acc->data + blk_offset, copy_len);
@@ -288,7 +381,7 @@ static ssize_t file_read_batch(int inum, char* buf, off_t offset, size_t len)
         return -1;
     }
 
-    const size_t max_blocks = dsa_batch_task_num;
+    const size_t max_blocks = file_cache_batch_limit();
     Segment vecs[dsa_batch_task_num];
     
     uint64_t bytes_read = 0;
@@ -324,8 +417,16 @@ static ssize_t file_read_batch(int inum, char* buf, off_t offset, size_t len)
                 BlockHandle bh = bc_get_handle(phys_blk);
                 if (unlikely(!bh))
                 {
-                    log_err("[file_read] Failed to read physical block %lu", phys_blk);
-                    return bytes_read;
+                    if (vec_nr != 0)
+                    {
+                        dsa_copyv_ex(vecs, vec_nr, SHAOFS_DSA_READ_TO_USER);
+                        batch.release();
+                        vec_nr = 0;
+                    }
+                    if (!read_uncached_data_block(phys_blk, buf + bytes_read + batch_bytes, blk_offset, copy_len, "file_read"))
+                        return bytes_read;
+                    batch_bytes += copy_len;
+                    continue;
                 }
 
                 CacheEntry<BlockID, BlockData>* entry = nullptr;
@@ -377,17 +478,29 @@ static bool write_cached_allocated_block_locked(MInode* inode,
         return false;
     }
 
-    BlockHandle bh = is_new_block ? bc_get_handle(phys_blk, false) : bc_get_handle(phys_blk);
+    bool zero_source_block = is_new_block || logical_blk * BLOCK_SIZE >= inode->file_size;
+    BlockHandle bh = zero_source_block ? bc_get_handle(phys_blk, false) : bc_get_handle(phys_blk);
     if (unlikely(!bh))
     {
-        log_err("[%s] Failed to get cache handle for physical block %lu", log_prefix, phys_blk);
-        return false;
+        if (!write_uncached_regular_block(inode, phys_blk, zero_source_block, op, log_prefix))
+        {
+            log_err("[%s] Failed to get cache handle for physical block %lu", log_prefix, phys_blk);
+            return false;
+        }
+
+        uint64_t new_end_pos = op.file_offset + op.len;
+        if (update_file_size && new_end_pos > inode->file_size)
+        {
+            inode->file_size = new_end_pos;
+            mark_inode_metadata_dirty(inode);
+        }
+        return true;
     }
 
     register_directory_data_block(inode, phys_blk);
 
     CachedWriteOp mapped_op = op;
-    mapped_op.zero_full_block = is_new_block && op.len < BLOCK_SIZE;
+    mapped_op.zero_full_block = zero_source_block && op.len < BLOCK_SIZE;
     mapped_op.mark_valid = true;
     copy_to_cached_block(inode, bh, mapped_op);
 
@@ -408,7 +521,7 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
     if (unlikely(!ih)) 
     {
         log_err("[file_write] Failed to get inode %d from cache", inum);
-        return -1;
+        return -ENOENT;
     }
 
     uint64_t bytes_written = 0;
@@ -443,10 +556,11 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
                         .mark_valid = false,
                         .dirty_mode = CachedWriteDirtyMode::kNormal,
                     };
-                    if (!write_cached_existing_block(const_cast<MInode*>(&(*read_acc)), phys_blk, op, "file_write")) break;
-
-                    bytes_written += copy_len;
-                    fast_path_success = true;
+                    if (write_cached_existing_block(const_cast<MInode*>(&(*read_acc)), phys_blk, op, "file_write"))
+                    {
+                        bytes_written += copy_len;
+                        fast_path_success = true;
+                    }
                 }
             }
         } // Inode 共享读锁释放
@@ -477,7 +591,7 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
         bytes_written += copy_len;
     }
 
-    return (bytes_written == 0 && len > 0) ? -1 : bytes_written;
+    return (bytes_written == 0 && len > 0) ? -EIO : bytes_written;
 }
 
 static ssize_t file_write_scalar_locked(MInode* inode, const char* buf, uint64_t offset, size_t len)
@@ -530,10 +644,17 @@ static ssize_t file_write_batch_new_blocks_locked(MInode* inode, const char* buf
     {
         BlockHandle bh = bc_get_handle(blocks[i], false);
         if (unlikely(!bh))
-            return 0;
+        {
+            batch.release();
+            return write_uncached_regular_full_blocks_locked(inode, blocks, buf, offset, batch_blocks, "file_write");
+        }
 
         CacheEntry<BlockID, BlockData>* entry = nullptr;
-        if (unlikely(!batch.add(std::move(bh), true, &entry))) return 0;
+        if (unlikely(!batch.add(std::move(bh), true, &entry)))
+        {
+            batch.release();
+            return write_uncached_regular_full_blocks_locked(inode, blocks, buf, offset, batch_blocks, "file_write");
+        }
         vecs[vec_nr++] = {entry->data.data, buf + i * BLOCK_SIZE, BLOCK_SIZE};
     }
 
@@ -579,21 +700,21 @@ ssize_t file_write_append(int inum, const char* buf, size_t len, off_t* new_off)
     if (unlikely(!ih))
     {
         log_err("[file_write_append] Failed to get inode %d from cache", inum);
-        return -1;
+        return -ENOENT;
     }
 
     auto write_acc = ih.write_access();
     if (!write_acc->used)
     {
         log_err("[file_write_append] Inode %d is not in use", inum);
-        return -1;
+        return -ENOENT;
     }
 
     uint64_t start = write_acc->file_size;
     ssize_t bytes_written = file_write_extend_locked(write_acc, buf, start, len);
 
     if (new_off) *new_off = start + bytes_written;
-    return (bytes_written == 0 && len > 0) ? -1 : bytes_written;
+    return (bytes_written == 0 && len > 0) ? -EIO : bytes_written;
 }
 
 static ssize_t file_write_eof_extension(int inum, const char* buf, off_t offset, size_t len)
@@ -604,14 +725,14 @@ static ssize_t file_write_eof_extension(int inum, const char* buf, off_t offset,
     if (unlikely(!ih))
     {
         log_err("[file_write] Failed to get inode %d from cache", inum);
-        return -1;
+        return -ENOENT;
     }
 
     auto write_acc = ih.write_access();
     if (!write_acc->used)
     {
         log_err("[file_write] Inode %d is not in use", inum);
-        return -1;
+        return -ENOENT;
     }
     if (write_acc->type != REGULAR) return 0;
 
@@ -628,10 +749,10 @@ static ssize_t file_write_batch_existing(int inum, const char* buf, off_t offset
     if (unlikely(!ih))
     {
         log_err("[file_write] Failed to get inode %d from cache", inum);
-        return -1;
+        return -ENOENT;
     }
 
-    const size_t max_blocks = dsa_batch_task_num;
+    const size_t max_blocks = file_cache_batch_limit();
     Segment vecs[dsa_batch_task_num];
 
     uint64_t bytes_written = 0;
@@ -647,7 +768,7 @@ static ssize_t file_write_batch_existing(int inum, const char* buf, off_t offset
             if (!read_acc->used)
             {
                 log_err("[file_write] Inode %d is not in use", inum);
-                return bytes_written > 0 ? bytes_written : -1;
+                return bytes_written > 0 ? bytes_written : -ENOENT;
             }
 
             for (size_t blocks = 0; blocks < max_blocks && bytes_written + batch_bytes < len; blocks++)

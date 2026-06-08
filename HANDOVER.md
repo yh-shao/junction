@@ -62,6 +62,19 @@ shaoFS 是一个构建在 **Junction LibOS + Caladan uthread runtime** 之上的
 - 2026-06-06 已完成 YCSB-cpp + unmodified LevelDB 的 Junction/ShaoFS 验证，详细结果见 `test.md`。Workload A 100000-record full rerun日志为 `/tmp/ycsb_final_rerun_20260606_023919`，load `42100 ops/sec`，run `27890.8 ops/sec`。
 - 当前 `build/CMakeCache.txt` 实测为 `SHAOFS_IO_PREEMPT:BOOL=OFF`、`SHAOFS_CRASH_CONSISTENCY:BOOL=ON`；`build/junction/caladan_test.config` 为 `runtime_kthreads 1`、`runtime_spinning_kthreads 0`、`runtime_guaranteed_kthreads 0`、`runtime_quantum_us 100`、`enable_storage 1`，且没有 `storage_pci_addrs` 行。
 
+### 1.7 2026-06-07 当前交接快照
+
+- 本轮完成了 ShaoFS BlockCache sensitivity 自动化和最终完整矩阵实验。正式报告为 `sensitivity.md`，最终结果目录为 `reports/blockcache_sensitivity_20260607_113134`；最初用于调试脚本和定位失败点的实验不计入该报告。
+- 新增自动化脚本：`junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh` 和 `junction/fs/mytest/scripts/summarize_blockcache_sensitivity.py`。runner 会按矩阵 patch `junction/fs/core.cc::InitMyFs()` 中的 `init_block_cache()`，逐点 rebuild、fresh mkfs、启动/清理 iokernel、运行 FIO prepare/read，并在退出时恢复 `core.cc`；`RESTORE_BUILD=1` 时还会重建默认二进制。
+- 新增 targeted 回归测试源：`junction/fs/mytest/test_shaofs_cache_pressure_fallback.c`，用于在小 per-shard BlockCache capacity 下高并发写/读验证数据正确性。
+- 当前核心代码增加了 BlockCache pressure 安全处理：`bc_get_handle()` 只在 handle 获取失败时做有限次 writeback drain + `thread_yield()` + retry；regular file data block 读写在 cache handle 获取失败时可走 uncached SPDK read/write fallback；read 和 existing-block overwrite 的批量 pin 宽度会按 `bc_shard_capacity()/4` 限流。正常默认配置的 cached fast path 不变。
+- 修复后曾失败的小 shard-capacity 点 `init_block_cache(8192, 256)` 已通过 targeted correctness 和 FIO read 测试；默认 `65536/256` 的 sanity check 为约 `720457 IOPS / 2814 MiB/s`，与此前约 `719K IOPS` 一致，未观察到默认 fast path 回退。
+- 最终 sensitivity 矩阵：capacity `8192 16384 32768 65536 131072`，shards `16 64 256 1024`，每点重复 3 次，FIO buffered 4KB random read，128 jobs，1GiB working set。60 次运行中 59 次 `ok`，1 次 `prepare_failed`；所有成功 read JSON 可解析且 job error 总数为 0。
+- 最佳配置：`capacity=131072` blocks（512MiB）、`shards=64`，平均 `1,083,797 IOPS`、`4233.5 MiB/s`。默认 `65536/256` 平均 `719,230 IOPS`、`2809.4 MiB/s`；最佳相对默认提升 `+50.69%`。在该 workload 下，capacity 影响显著大于 shard 数影响。
+- 唯一失败点为 `capacity=8192`、`shards=1024`、`repeat=1`，per-shard capacity 只有 8 blocks。prepare log 显示 `alloc_blocks failed to get bitmap handle` 和 `bmap_lookup_extent() Failed to get indirect block`，FIO 在 `end_fsync` 报 `Input/output error`；同一参数的 repeat 2/3 成功。因此 per-shard=8 仍是极端边界，不应作为推荐配置。
+- 当前 `junction/fs/core.cc` 已恢复为默认 `init_block_cache();`；`build/CMakeCache.txt` 当前为 `SHAOFS_IO_PREEMPT=OFF`、`SHAOFS_CRASH_CONSISTENCY=ON`。本轮结束时确认无残留 `iokerneld` / `junction_run` / `fio` / `timeout` 进程。
+- 注意：本轮新增的 `sensitivity.md`、`plan.md`、`junction/fs/mytest/scripts/` 下脚本、`test_shaofs_cache_pressure_fallback.c` 和 `reports/blockcache_sensitivity_20260607_113134/` 在当前工作区是未跟踪文件；接手者需要决定是否纳入版本控制。
+
 ---
 
 ## 第二章：全局系统架构
@@ -349,6 +362,7 @@ junction/fs/shaofs/                    ← 我们的项目代码
 | `journal_layout_probe.c` | Crash consistency 测试 | 打开 shaoFS 根路径，确认带 journal 字段的新 superblock 可以正常 mount |
 | `journal_recovery_prepare.c` | Crash consistency 测试 | 创建目录和文件，`--crash` 模式下写入/flush 后循环等待，供外部 `timeout -s KILL` 模拟崩溃 |
 | `journal_recovery_check.c` | Crash consistency 测试 | 下一次 mount 后检查崩溃前创建的目录、文件大小和数据内容是否恢复一致 |
+| `test_shaofs_cache_pressure_fallback.c` | 回归测试 | 小 BlockCache per-shard capacity 压力测试；默认 128 pthread 写/read/校验私有文件，用于验证 regular data block uncached fallback 和 cache-pressure retry |
 | `test_shaofs_unlink.c` | 回归测试 | 覆盖 shaoFS `unlink` 的目录项删除、inode/data 回收和错误码行为 |
 | `test_shaofs_dir_index.c` | 回归测试 | 覆盖目录运行时 hash/index 的 lookup/add/delete/free slot 行为 |
 | `test_shaofs_append_prealloc.c` | 回归测试 | 覆盖 EOF append 预分配和 extent/数据一致性 |
@@ -379,6 +393,8 @@ junction/fs/shaofs/                    ← 我们的项目代码
 | `junction/fs/mytest/benchmark/fio_test/ext4_psync_256job_randread_3500m_direct.fio` | ext4 对比 O_DIRECT random read 配置：256 jobs × 3500MiB private files，`psync`/`iodepth=1`/`direct=1`，与 ShaoFS near-full jobfile 形态对应 |
 | `junction/fs/mytest/scripts/cg_run.sh` | 通用 cgroup v2 runner：创建 cpuset/memory cgroup，运行目标命令，收集 `cpu.stat` / `memory.events` / `memory.peak` 并清理 |
 | `junction/fs/mytest/scripts/run_ext4_fio.sh` | ext4 FIO 主脚本：revert FIO patch、reset ext4、drop cache、通过 `cg_run.sh` 跑 FIO 并保存 log/cgroup stats |
+| `junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh` | ShaoFS BlockCache sensitivity 主脚本：patch `core.cc::init_block_cache()` 参数、rebuild、mkfs、启动/清理 iokernel、运行 FIO prepare/read、生成 results.csv |
+| `junction/fs/mytest/scripts/summarize_blockcache_sensitivity.py` | 读取 sensitivity `results.csv`、FIO JSON 和日志，生成 `summary.csv` 与 `report.md` |
 | `junction/fs/mytest/scripts/fio_test/ext4_directio.fio` | ext4 版 16-job direct I/O FIO 配置，和 shaoFS `directio.fio` 对应 |
 | `junction/fs/mytest/scripts/fio_test/psync_128job_randread.fio` | ext4 版 128-job psync random read 配置，和 shaoFS `psync_128job_randread_sweep.fio` 形态对应 |
 | `junction/fs/mytest/scripts/fio_test/psync_128job_randread_large.fio` | ext4 版大工作集 128-job psync random read 配置，目录为 `/mnt/nvme/ext4_bench` |
@@ -843,6 +859,26 @@ dir_delete_entry()→ DirWriteGuard (rwmutex_wrlock)
 - 小块/标量写仍主要调用 `bc_mark_block_dirty()`，避免 webserver 这类大量小文件/读主导 workload 因过度后台写回而增加队列、锁和 I/O 干扰。
 - metadata block 不走 data writeback 队列；metadata dirty 的持久化由 journal commit/checkpoint 机制负责。
 - `shaofs_sync_all()` 调用 `bc_drain_writeback()`，`final_flush()` 调用 `bc_stop_writeback_and_drain()`，之后再 drain journal checkpoint、写 imap/GDT/inode cache/block cache，并在 clean shutdown 时清 dirty marker。
+
+### 5.8.2 BlockCache pressure fallback 与小 shard-capacity 边界
+
+2026-06-07 的 BlockCache sensitivity 调试确认：当 `capacity / shards` 过小，单个 shard 可容纳的 cache entry 只有几十甚至个位数时，FIO prepare/write 阶段会因为 data block、bitmap block、extent metadata block 同时竞争同一 shard 而无法拿到 cache handle。旧代码中部分路径直接返回 `-1`，FIO 侧常表现为非直观的 `EPERM` 或 prepare failure；更深层的失败可能发生在 metadata 路径，例如 `alloc_blocks failed to get bitmap handle`、`Failed to get indirect block` 或 extent tree overflow/lookup failure。
+
+当前修复是“失败路径兜底”，不是改变默认 fast path：
+
+- `blockCache.cc::bc_get_handle(id, fetch_on_miss)` 先走原来的 `get_block_cache().getHandle()`；只有失败时才最多执行 `kCachePressureYieldRetries=8` 轮 `drain_writeback_queue_once()` + `thread_yield()` + retry。
+- retry 路径故意不调用 `bc_flush_all()` 或 checkpoint，避免 caller 持有某个 block rw lock 时递归等待自己或放大 metadata 写回死锁风险。
+- `blockCache.h::bc_shard_capacity()` 暴露实际 per-shard capacity，供文件 I/O 路径在极小 shard 下做批处理限流。
+- `file.cc::file_cache_batch_limit()` 当前取 `max(1, bc_shard_capacity()/4)`，并上限为 `dsa_batch_task_num`。该 limit 只用于 cached read batch 和 existing-block overwrite batch，降低一次操作同时 pin 住过多同 shard cache entry 的概率。
+- 新块 EOF append/full-block write 的预分配批量仍保持 `dsa_batch_task_num` 宽度，不随 `file_cache_batch_limit()` 缩小；此前曾尝试对它限流，但会导致 extent 更碎、metadata 压力更大，反而触发失败。
+- regular file data block 在 cache handle 失败时可走 uncached fallback：`read_uncached_data_block()` 用 `shaofs_storage_read()` / `shaofs_storage_read_obj()` 直接读；`write_uncached_regular_block()` 对 full-block 直接 `shaofs_storage_write()`，partial-block 做读改写或新块 zero-fill，成功后 `bc_invalidate_block(phys_blk)` 保持 cache 一致性。
+- fallback 只面向 regular data blocks。metadata block 仍依赖 BlockCache/journal 路径；因此极端 per-shard capacity（例如 `8192/1024`，每 shard 8 blocks）仍可能在 bitmap 或 extent metadata handle 上偶发失败。
+
+维护建议：
+
+- 不要把 `bc_get_handle()` 的失败 retry 改成全局 flush 或 synchronous checkpoint；这会在锁持有路径里引入更大的死锁/自等待风险。
+- 不要为了追求“统一”而把 new-block append batch 也按 `bc_shard_capacity()/4` 缩小；这会增加 extent 数和 metadata cache 压力。
+- 对 sensitivity/benchmark 报告，应记录 actual shard count、actual shard capacity 和 failed runs。`capacity/shards < 16` 属于极端边界配置，不建议作为默认或推荐配置。
 
 ### 5.9 Crash consistency：metadata-only redo journal + dirty repair
 
@@ -1459,6 +1495,57 @@ printf 'syh2syh\n' | sudo -S junction/fs/mytest/scripts/run_ext4_fio.sh \
 ```
 
 注意：对 ext4 运行前应确保没有 IOKernel 持有 NVMe 设备。`run_ext4_fio.sh` 会重建 FIO 为普通版；回到 shaoFS/Junction FIO 测试前，必须重新执行 `toggle_fio.sh apply`，让 FIO 回到 `--disable-shm` + shaoFS O_DIRECT buffer 适配状态。
+
+### 6.9A 运行 BlockCache sensitivity 完整矩阵
+
+最终脚本：
+
+```bash
+junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh
+junction/fs/mytest/scripts/summarize_blockcache_sensitivity.py
+```
+
+脚本默认矩阵：
+
+- `CAPACITY_LIST="8192 16384 32768 65536 131072"`
+- `SHARD_LIST="16 64 256 1024"`
+- `REPEATS=3`
+- `FIO_NUMJOBS=128`
+- `FIO_FILE_SIZE=8M`
+- `FIO_RUNTIME_SEC=30`
+- `FIO_RAMP_SEC=5`
+- `RUNTIME_KTHREADS=4`
+- `PCI_ADDRS=0000:5b:00.0`
+
+推荐复现命令：
+
+```bash
+cd /home/syh/MyProj1/junction
+SUDO_PASSWORD=syh2syh \
+RESTORE_BUILD=1 \
+CAPACITY_LIST="8192 16384 32768 65536 131072" \
+SHARD_LIST="16 64 256 1024" \
+REPEATS=3 \
+RUNTIME_KTHREADS=4 \
+FIO_NUMJOBS=128 \
+FIO_FILE_SIZE=8M \
+FIO_RUNTIME_SEC=30 \
+FIO_RAMP_SEC=5 \
+PCI_ADDRS="0000:5b:00.0" \
+junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh
+```
+
+脚本行为：
+
+1. 保存原始 `junction/fs/core.cc`。
+2. 对每个参数组合把 `InitMyFs()` 中唯一的 `init_block_cache();` 替换为 `init_block_cache(capacity, shards);`。
+3. 每个参数组合重新执行 `scripts/build.sh`；同一参数的后续 repeat 复用 build marker。
+4. 每次 repeat 前 kill stale `junction_run` / `iokerneld`，执行 `/home/syh/mkfs/mkfs.sh <PCI_ADDRS>`，启动 `lib/caladan/iokerneld ias`。
+5. 在 Junction 内运行 FIO prepare buffered sequential write，然后运行 buffered 4KB random read，均用 `timeout` 包裹。
+6. 每点写入 `results.csv`，结束后调用 summarizer 生成 `summary.csv` 和 `report.md`。
+7. 退出 trap 会 kill runtime 进程、恢复 `core.cc`；`RESTORE_BUILD=1` 时重建默认二进制。
+
+最终正式实验报告已整理到 `sensitivity.md`。该文件只记录最终完整矩阵，不包含早期调试阶段实验。
 
 ### 6.10 运行 Caladan raw storage fixed-QD benchmark
 
@@ -2466,6 +2553,64 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 
 本轮测试结束后已清理测试进程；接手时仍建议先执行 `pgrep -a iokerneld` / `pgrep -a junction_run` 确认现场干净。2026-06-03 当时构建缓存中 `SHAOFS_CRASH_CONSISTENCY=ON`、`SHAOFS_IO_PREEMPT=ON`；当前 cache 状态以 `1.6` 为准。
 
+### 8.14 2026-06-07 BlockCache pressure fix 与 sensitivity 结果
+
+本轮目标是分析 BlockCache capacity 和 shard number 对 ShaoFS buffered random-read workload 的敏感度，并修复过小 per-shard capacity 导致 prepare/write 失败的问题。
+
+**问题根因**：
+
+- 初始 sensitivity 实验中，小 per-shard capacity 组合会在 FIO prepare/write 阶段失败，尤其是 `capacity/shards` 为 8/16/32/64 blocks 的配置。
+- 直接症状是文件写入无法拿到 BlockCache handle；由于旧代码部分路径返回 `-1`，FIO 侧可能显示为 `EPERM` 或普通 prepare failure。
+- 深层原因不只在数据块 cache：extent metadata、group bitmap、indirect extent block 等 metadata block 也需要 BlockCache。极小 shard 下，多个线程和多个 metadata/data block 竞争同一个 shard，handle 分配/驱逐失败会传播到 `alloc_blocks()` 或 `bmap_lookup_extent()`。
+
+**已完成代码修改**：
+
+- `junction/fs/shaofs/blockCache.cc`
+  - `bc_get_handle()` 增加 failure-only retry：最多 8 次 drain writeback queue、`thread_yield()`、重试。
+  - 新增 `bc_shard_capacity()`。
+- `junction/fs/shaofs/blockCache.h`
+  - 声明 `bc_shard_capacity()`。
+- `junction/fs/shaofs/file.cc`
+  - 新增 `file_cache_batch_limit()`，在 read batch 和 existing-block overwrite batch 中按 per-shard capacity 限流。
+  - 新增 uncached regular data block fallback：`read_uncached_data_block()`、`write_uncached_regular_block()`、`write_uncached_regular_full_blocks_locked()`。
+  - `file_read_blockwise()` / `file_read_batch()` 在 cache handle 失败时尝试 uncached read fallback。
+  - `write_cached_allocated_block_locked()` 在 cache handle 失败时对 regular data block 尝试 uncached write fallback，并维护 file_size/metadata dirty。
+  - `file_write_batch_new_blocks_locked()` 在新块 full-block batch 中遇到 cache handle 或 batch.add 失败时，对整批已预分配 block 使用 uncached write fallback；但 batch width 保持 `dsa_batch_task_num`，不按 shard capacity 缩小。
+  - 部分触达的写路径把模糊 `-1` 改为更明确的 `-ENOENT` 或 `-EIO`。
+
+**新增测试/脚本/报告**：
+
+- `junction/fs/mytest/test_shaofs_cache_pressure_fallback.c`：128 pthread 默认并发写/read/校验私有文件，用于复现小 shard-capacity pressure。
+- `junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh`：完整矩阵 runner。
+- `junction/fs/mytest/scripts/summarize_blockcache_sensitivity.py`：CSV/JSON/log 汇总成 Markdown report。
+- `sensitivity.md`：最终正式 sensitivity 报告，只记录最终完整矩阵。
+
+**验证结果**：
+
+- targeted correctness：`test_shaofs_cache_pressure_fallback 128 2097929` 在 `init_block_cache(8192, 256)` 下通过；日志目录 `reports/cache_pressure_fix_20260607_110722`。
+- 先前失败 FIO 点 `capacity=8192`、`shards=256`、`numjobs=128`、`file_size=8M` 已通过 prepare/read；read IOPS `556115.902`、bandwidth `2172.271 MiB/s`；日志目录 `reports/cache_pressure_fio_20260607_110851`。
+- 默认配置 sanity：恢复 `init_block_cache();` 后，`65536/256` FIO read IOPS `720457.008`、bandwidth `2814.217 MiB/s`、job errors `0`；日志目录 `reports/cache_pressure_default_perf_20260607_111050`。这与此前默认约 `719K IOPS` 一致。
+- 完整最终矩阵结果目录：`reports/blockcache_sensitivity_20260607_113134`。共 60 runs，59 ok，1 prepare_failed；所有成功 FIO JSON 可解析，成功 read job errors 总数为 0。
+
+**最终 sensitivity 关键表**：
+
+| Capacity | 16 shards | 64 shards | 256 shards | 1024 shards |
+| --- | --- | --- | --- | --- |
+| 8192 blocks (32 MiB) | 556,932 | 559,000 | 557,009 | 556,303 |
+| 16384 blocks (64 MiB) | 577,633 | 575,428 | 576,526 | 575,628 |
+| 32768 blocks (128 MiB) | 619,971 | 616,683 | 618,335 | 616,215 |
+| 65536 blocks (256 MiB) | 721,269 | 720,137 | 719,230 | 719,957 |
+| 131072 blocks (512 MiB) | 1,078,441 | 1,083,797 | 1,078,688 | 1,081,398 |
+
+结论：
+
+- 最佳配置是 `131072/64`，平均 `1,083,797 IOPS`、`4233.5 MiB/s`。
+- 默认配置 `65536/256` 平均 `719,230 IOPS`、`2809.4 MiB/s`。
+- 最佳相对默认提升 `+50.69%`。
+- 对该 1GiB buffered 4KB random-read workload，BlockCache capacity 的影响远大于 shard number；同一 capacity 下 16/64/256/1024 shards 差异整体较小。
+- 唯一失败点为 `8192/1024/r1`，per-shard capacity 只有 8 blocks。prepare log 中出现 metadata cache pressure：`alloc_blocks failed to get bitmap handle for gid=5`、`bmap_lookup_extent() Failed to get indirect block [2153]`，FIO 在 `end_fsync` 报 `Input/output error`。同一参数的 r2/r3 成功，说明这是极端边界不稳定点，不是默认配置问题。
+- 本轮结束时 `core.cc` 已恢复为默认 `init_block_cache();`，并通过 `RESTORE_BUILD=1` 重建默认二进制。
+
 ---
 
 ## 第九章：已知缺陷与待办事项
@@ -2505,6 +2650,9 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 31. **多盘 auto attach 存在 stale volume 选择风险**：默认 `caladan_test.config` 不写 `storage_pci_addrs` 时会 attach 所有 SPDK 可见 NVMe；`shaofs_read_primary_superblock()` 会扫描并选择 v2 primary superblock。如果额外盘残留另一个 ShaoFS v2 primary superblock，可能选中非预期 volume。正式实验请显式配置 `storage_pci_addrs` 并与 `mkfs.sh` 参数一致。
 32. **ShaoFS mmap 是 LevelDB 兼容层，不是完整 mmap 文件系统实现**：只支持 regular file read-only eager-copy snapshot；不要把它用于 writable mmap、共享写回、数据库间共享内存或 mmap coherence 语义验证。
 33. **跨目录 rename 对目录有限制**：`dir_replace_entry_cross_dir()` 当前对 source 为 DIRECTORY 返回 `-EXDEV`，同目录目录 rename 已通过测试；如果未来要完整支持 POSIX 目录 rename/rmdir，需要重新审计 `.`/`..`、nlink、空目录检查和 crash consistency。
+34. **BlockCache per-shard capacity 极小时仍可能失败**：2026-06-07 修复后，默认 `65536/256` 和多数小 shard-capacity 组合可正常运行，但 `8192/1024`（每 shard 8 blocks）在完整矩阵中仍有 1/3 次 prepare failure。根因在 metadata block（bitmap/indirect extent）也需要 cache handle；当前 fallback 只覆盖 regular data block，不覆盖 metadata journal/cache 路径。该配置应视为极端边界，不建议作为默认或推荐参数。
+35. **BlockCache pressure retry 不能随意扩大为全局 flush/checkpoint**：`bc_get_handle()` 当前只在失败时有限 retry/yield，不做 `bc_flush_all()` 或 checkpoint。若在持有 block rw lock 的路径中递归触发全局 flush，可能引入自等待、死锁或严重尾延迟。
+36. **Sensitivity 脚本和最终报告当前仍是未跟踪文件**：`junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh`、`summarize_blockcache_sensitivity.py`、`junction/fs/mytest/test_shaofs_cache_pressure_fallback.c`、`sensitivity.md`、`reports/blockcache_sensitivity_20260607_113134/` 当前在主仓库中未跟踪。若将 sensitivity 作为论文或长期回归资产，应纳入版本控制或迁移到明确的 artifact 目录。
 
 ### 9.2 优先待办任务
 
@@ -2632,12 +2780,25 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 - 如果内存放大明显，优先考虑小目录不建完整索引、降低 `kDirIndexNodeChunkEntries`，或超过目录项阈值后再建 hash index；修改后必须覆盖 `dir_add_entry()` free slot 复用、`dir_delete_entry()`、`dir_is_empty()` 和 remount 后扫描行为。
 - 评估删除或弱化 `dentryCache` 时，只能把 `namei()` miss/backend 路径改为直接依赖 `dir_lookup()`/`DirIndex`；不能用 `dentryCache` 替代 `DirIndex`，因为前者不保存目录项 offset/free slot/live child。该实验需要和当前 Filebench 四项 baseline 对比，确认 path lookup 性能没有显著下降。
 
+**Task 22: 固化 BlockCache sensitivity 实验资产**
+- 决定是否将 `run_shaofs_blockcache_sensitivity.sh`、`summarize_blockcache_sensitivity.py`、`test_shaofs_cache_pressure_fallback.c`、`sensitivity.md` 纳入版本控制；如果纳入，需要同时保留脚本可执行权限。
+- 给 runner 增加可选的 arbitrary pair list，避免只靠矩阵笛卡尔积测试少量关注点时跑不必要组合。
+- 在 summary/report 中显式标出 per-shard capacity，并对 `capacity/shards < 16` 给出 warning。
+- 对最终论文数据建议至少再做一轮完整矩阵重复，或固定最佳/默认/边界点做更多 repeats，避免单次 1/3 prepare failure 或运行时机器负载影响结论。
+- 若未来希望支持 `8192/1024` 这类 per-shard=8 的极端配置，需要设计 metadata handle fallback 或 metadata pin budget；但必须先证明不会破坏 journal/checkpoint 正确性和默认性能。
+
 ---
 
 ## 第十章：文件修改历史总览
 
 | 文件 | 修改类型 | 说明 |
 |------|----------|------|
+| `junction/fs/shaofs/blockCache.cc` / `blockCache.h` | Correctness + robustness | 2026-06-07 BlockCache pressure 修复：`bc_get_handle()` 失败时执行有限 drain/yield/retry；新增 `bc_shard_capacity()` 暴露 per-shard capacity，供文件 I/O 批处理限流 |
+| `junction/fs/shaofs/file.cc` | Correctness + pressure fallback | 2026-06-07 新增 regular data block uncached read/write fallback；read batch 和 existing-block overwrite batch 按 shard capacity 限流；new-block append batch 保持宽批量避免 extent 碎片；部分写失败返回改为明确负 errno |
+| `junction/fs/mytest/test_shaofs_cache_pressure_fallback.c` | New regression test | 2026-06-07 新增小 BlockCache shard-capacity 压力正确性测试，默认 128 pthread 写/read/校验私有文件 |
+| `junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh` | Benchmark tooling | 2026-06-07 新增 BlockCache capacity/shard sensitivity runner：自动 patch `core.cc`、rebuild、mkfs、启动/清理 iokernel、运行 FIO prepare/read、写 results.csv 并恢复默认源码 |
+| `junction/fs/mytest/scripts/summarize_blockcache_sensitivity.py` | Benchmark tooling | 2026-06-07 新增结果汇总脚本：读取 results.csv/FIO JSON/log，生成 summary.csv 和 report.md |
+| `sensitivity.md` / `reports/blockcache_sensitivity_20260607_113134/` | Experiment docs | 2026-06-07 最终 BlockCache sensitivity 完整矩阵报告与原始 artifact；60 runs、59 ok、最佳 `131072/64` 为 `1,083,797 IOPS`，默认 `65536/256` 为 `719,230 IOPS` |
 | `junction/fs/shaofs/storage_volume.h/cc` | Feature + correctness | 2026-06-06 当前多盘核心：扫描 primary superblock，按 PCI 地址建立 formatted disk id 到 runtime dev id 的映射，封装所有 ShaoFS virtual LBA 到 `storage_*_dev()` / `DMA_*_dev()` 的转换；解决 SPDK probe 顺序与 mkfs disk 顺序不一致问题 |
 | `junction/fs/shaofs/fs.h` / `/home/syh/mkfs/fs.h` | On-disk format | v2 superblock/disk table/disk header：`SHAOFS_FORMAT_VERSION=2`、`SHAOFS_MAX_DISKS=8`、`ShaoFSDiskEntry`、`ShaoFSDiskHeader` |
 | `/home/syh/mkfs/mkfs.c` / `/home/syh/mkfs/mkfs.sh` | Multi-disk mkfs | mkfs 支持 1..8 盘，data group 按盘分配，disk0 保存 metadata/journal；`mkfs.sh` 无参数默认格式化三盘 `0000:5b:00.0 0000:5a:00.0 0000:b9:00.0` |

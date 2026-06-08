@@ -174,6 +174,7 @@ bool bc_mark_block_dirty(BlockHandle& h);       // 标记 block 脏
 bool bc_mark_data_block_dirty(BlockHandle& h);  // 标记 data block 脏并加入后台写回队列
 bool bc_clean_block_if_unchanged(BlockID id, const void* image); // checkpoint 完成后，仅当缓存内容仍等于已落盘镜像时清脏
 bool bc_is_cached_valid(BlockID id);            // 只探测缓存中是否已有有效副本，不触发 miss 分配或后端读
+size_t bc_shard_capacity();                     // 返回每个 BlockCache shard 的实际容量，用于压力感知的批处理限流
 void bc_flush_all();                            // 将 cache 中所有脏数据刷回后端存储
 void bc_start_writeback();                      // 启动后台 data block 写回线程
 void bc_drain_writeback();                      // 尽力清空后台写回队列但不停止后台线程
