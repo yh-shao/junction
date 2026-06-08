@@ -1,6 +1,6 @@
 # shaofs / Caladan Storage Quota Policy
 
-Last updated: 2026-05-29
+Last updated: 2026-06-08
 
 本文档梳理当前 Caladan storage quota 机制的实现状态。该机制位于 Caladan runtime 与 iokernel 之间，作用对象是使用 `lib/caladan/runtime/storage.c` 发起的 SPDK storage IO。shaofs 通过 storage 层访问 NVMe，因此也被该机制覆盖。
 
@@ -11,6 +11,10 @@ Last updated: 2026-05-29
 3. 默认 `storage_quota_mode = elastic`，保留 adaptive refill 和 global pool borrow，用于低负载下充分使用空闲硬件能力。
 4. `storage_quota_mode = hard_cap` 会禁止 global pool borrow，并在 iokernel refill 阶段把每个 task 的周期额度限制到 `storage_quota_iops` / `storage_quota_bytes` 配置值。
 5. 单 task 实验显示 hard_cap 可以把 throughput / IOPS 稳定限制到目标附近，且默认 elastic 模式相对 quota disabled 没有可观性能退化。
+6. 当前硬件默认容量已按单块 Samsung PM9A3 的实测值校准；由于现有 bucket 不区分读写，默认使用写侧保守值。
+7. 当前机制是 IO rate limiter，不是 outstanding command / hardware queue occupancy limiter。
+8. 当前 `storage_quota_iops` 更准确地说是 command-rate quota：它限制单位时间内通过 quota admission 的 IO 操作数；它不是 completion-path 上 acquire/release 的 in-flight command quota。
+9. 当前大多数同步标量 storage 路径一次 admission 对应一次 SPDK command；但 `storage_read_aligned_batch()` 是一个重要例外，它一次 admission 可能提交多个 SPDK read command。
 
 ## 1. 代码位置
 
@@ -56,6 +60,9 @@ Last updated: 2026-05-29
 2. 基于事件的精确唤醒。
 3. 多 task 场景下的完整公平性实验验证。
 4. 跨 runtime 的优先级隔离与突发流量评估。
+5. 读写独立 quota bucket。
+6. completion-path 上的 in-flight command quota。
+7. 对 batch API 按真实 SPDK command 数计费。
 
 ## 3. 策略常量
 
@@ -67,8 +74,13 @@ Last updated: 2026-05-29
 #define REFILL_TIME       0.1
 #define TO_US             1000000ULL
 
-#define HARDWARE_IOPS     1721252
-#define HARDWARE_BW       7037 * 1024 * 1024ULL
+#define SHAOFS_PM9A3_READ_IOPS   584000ULL
+#define SHAOFS_PM9A3_WRITE_IOPS  368000ULL
+#define SHAOFS_PM9A3_READ_BW     (2279ULL * 1024ULL * 1024ULL)
+#define SHAOFS_PM9A3_WRITE_BW    (1437ULL * 1024ULL * 1024ULL)
+
+#define HARDWARE_IOPS            SHAOFS_PM9A3_WRITE_IOPS
+#define HARDWARE_BW              SHAOFS_PM9A3_WRITE_BW
 
 #define DEFAULT_RATIO     0.001
 
@@ -95,13 +107,20 @@ Last updated: 2026-05-29
 - `REFILL_TIME = 0.1`
   - iokernel quota refill 的逻辑周期，当前为 100 ms。
 - `HARDWARE_IOPS`
-  - 配置中的硬件 IOPS 上限，当前为 `1721252`。
+  - 配置中的硬件 IOPS 上限，当前为 `368000`。
+  - 这是单块 Samsung PM9A3 4KB 随机写实测 IOPS，作为共享读写 bucket 的保守默认值。
 - `HARDWARE_BW`
-  - 配置中的硬件带宽上限，当前为 `7378829312 B/s`，约 `7037 MiB/s`。
+  - 配置中的硬件带宽上限，当前为 `1506803712 B/s`，约 `1437 MiB/s`。
+  - 这是单块 Samsung PM9A3 4KB 随机写实测带宽，作为共享读写 bucket 的保守默认值。
+- `SHAOFS_PM9A3_READ_*`
+  - 记录单块 Samsung PM9A3 4KB 随机读实测上限：`584000 IOPS`，`2279 MiB/s`。
+- `SHAOFS_PM9A3_WRITE_*`
+  - 记录单块 Samsung PM9A3 4KB 随机写实测上限：`368000 IOPS`，`1437 MiB/s`。
 - `GLOBALPOOL_RATIO = 0.2`
   - 理论上预留 20% 给 global pool / 弹性空间。
 - `TOTAL_*_ALLOCABLE`
   - iokernel 正常分配阶段使用的可分配资源，等于硬件能力的 80% 乘以周期长度。
+  - 在当前 PM9A3 写侧保守值下，约等价于 `294400 commands/s` 和 `1149.6 MiB/s` 的非 global-pool 分配能力。
 - `ALPHA = 0.4`
   - EWMA 中历史值权重；当前 demand 权重为 `1 - ALPHA = 0.6`。
 - `R1 = 0.6`, `R2 = 0.85`
@@ -211,7 +230,11 @@ typedef struct {
 
 - `iops`
   - IOPS 维度 token。
-  - 当前每次 storage operation 计为 1 IOP，即使该 operation 是 vector IO 或多 LBA IO。
+  - 当前每次 `storage_quota_admit()` 计为 1 个 IOPS token。
+  - 对普通同步标量路径，这通常等价于每个 SPDK command 计 1 个 command-rate token。
+  - 对 RMW write，若需要先读旧块，会分别对 RMW read 和最终 write admission。
+  - 对 `storage_read_aligned_batch()`，当前是整个 batch 计 1 个 IOPS token，但底层可能提交 `nr` 个 SPDK read command。
+  - 对 `read_blocks_from_disk()` / `write_blocks_to_disk()`，当前使用 SPDK readv/writev，计为 1 个 vector command。
 
 - `bytes`
   - byte bandwidth 维度 token。
@@ -291,8 +314,8 @@ storage_quota_enabled = true
 storage_quota_mode = elastic
 storage_quota_borrow_global = true
 storage_quota_refill_us = 100000
-storage_quota_iops = 1721252
-storage_quota_bytes = 7378829312
+storage_quota_iops = 368000
+storage_quota_bytes = 1506803712
 ```
 
 ### 5.1 quota_enabled / storage_quota_enabled
@@ -387,7 +410,7 @@ storage_quota_borrow_global = false
 默认值：
 
 ```c
-cfg_storage_quota_iops = HARDWARE_IOPS; // 1721252
+cfg_storage_quota_iops = HARDWARE_IOPS; // 368000
 ```
 
 当前作用：
@@ -401,7 +424,7 @@ cfg_storage_quota_iops = HARDWARE_IOPS; // 1721252
 默认值：
 
 ```c
-cfg_storage_quota_bytes = HARDWARE_BW; // 7378829312 B/s
+cfg_storage_quota_bytes = HARDWARE_BW; // 1506803712 B/s
 ```
 
 当前作用：
@@ -468,9 +491,12 @@ static inline int storage_quota_admit(enum storage_quota_op op,
 
 计费规则：
 
-- IOPS cost：每个 storage operation 计为 `1`。
+- IOPS cost：每次 `storage_quota_admit()` 计为 `1`，因此它是 admission-level command-rate token。
 - bytes cost：`lba_count * block_size`。
-- 对 vector IO，目前仍计为 1 IOP，但 bytes 会按所有 LBA 累加。
+- `op` 参数当前只标识调用语义，admission 仍使用共享读写 bucket，不按 read / write 区分不同 token。
+- 对普通同步标量 IO，一次 admission 通常对应一次 SPDK command。
+- 对 `storage_read_aligned_batch()`，一次 admission 会按所有 request 的 LBA 总数计算 bytes，但 IOPS 只计 `1`；如果 batch 内包含多个 request，则 command-rate 会被低估。
+- 对 SPDK vector IO，目前仍计为 1 IOPS token，bytes 会按所有 LBA 累加。
 - RMW write 若需要先读旧块，则会分别为 RMW read 和 write admission。
 
 失败回滚：
@@ -484,10 +510,16 @@ static inline int storage_quota_admit(enum storage_quota_op op,
 - `__storage_read()`
 - `storage_read_aligned()`
 - `storage_write_user_dma()`
-- batch / vector read paths
+- `storage_read_aligned_batch()`，但当前整个 batch 只消耗 1 个 IOPS token；
 - `DMA_read_block()` / `DMA_write_block()`
+- `readObj_sync()`
 - `read_blocks_from_disk()`
 - `write_blocks_to_disk()`
+
+未覆盖或特殊处理的路径：
+
+- `storage_async_read()` / `storage_async_write()` 以及 `_dev` 版本当前不调用 `storage_quota_admit()`，因此 raw async storage benchmark 不受该 quota 机制限制。
+- `storage_read_aligned_batch()` 虽然会进行 quota admission，但 command-rate 计费粒度是 batch，而不是 batch 内每个 SPDK command。
 
 ## 7. Runtime token 获取逻辑
 
@@ -573,8 +605,10 @@ static bool quota_try_acquire_tokens(uint32_t iops, uint64_t bytes)
 `storage_quota_wait()` 会循环调用该 pipeline；失败时 sleep：
 
 ```c
-timer_sleep(cfg_storage_quota_refill_us);
+timer_sleep(min(cfg_storage_quota_refill_us, QUOTA_WAIT_POLL_US));
 ```
+
+其中 `QUOTA_WAIT_POLL_US` 当前为 `1000 us`，所以 runtime 等待 quota 时最多按 1 ms 粒度轮询。
 
 ### 7.4 Local cache consume
 
@@ -884,7 +918,24 @@ g_bw_val  = HARDWARE_BW   * REFILL_TIME - final_sum_bw;
 3. elastic 模式下 refill 使用 `TOTAL_IOPS_ALLOCABLE` / `TOTAL_BW_ALLOCABLE` 和 adaptive target，不把配置值作为长期硬上限。
 4. 因此低配置值只影响初期和 borrow reserve，不能保证长期速率上限。
 
-### 10.2 hard_cap 模式是周期级 hard cap
+### 10.2 IOPS quota 是 command-rate，不是 in-flight queue-depth
+
+当前 `storage_quota_iops` 能作为 command-rate quota 使用：
+
+1. 每次 `storage_quota_admit()` 调用消耗 1 个 IOPS token。
+2. hard_cap 模式下，iokernel 每个 refill epoch 最多按 `storage_quota_iops` 换算后的 token 数发放。
+3. 单 task 4KB write 微基准中，`storage_quota_iops = 500` 可稳定得到约 500 IOPS。
+
+但它不是 in-flight command quota：
+
+1. token 在 SPDK submission 之前消耗。
+2. 正常 IO completion 后不会归还 token。
+3. 只有 admission 成功但后续提交或分配失败时，才通过 `storage_quota_cancel()` / `storage_quota_refund()` 退回 token。
+4. 因此它限制的是单位时间内通过 admission 的 command 数，不直接限制某一瞬间 app 占用的 NVMe submission/completion queue entry 数。
+
+如果目标是防止一个 app 长期用大量小 IO 独占设备吞吐，当前 IOPS quota 有效。若目标是防止一个 app 瞬间填满硬件或软件队列，还需要独立的 in-flight command quota：提交前 acquire queue slot，completion callback 或 poll completion 路径 release queue slot。
+
+### 10.3 hard_cap 模式是周期级 hard cap
 
 `storage_quota_mode = hard_cap` 时：
 
@@ -897,9 +948,10 @@ g_bw_val  = HARDWARE_BW   * REFILL_TIME - final_sum_bw;
 
 - 限速粒度是 `QUOTA_DEFAULT_REFILL_US = 100 ms`，不是每次 IO 的精确 pacing。
 - 短时间测试会受启动/结束边界和 100 ms epoch 粒度影响。
+- hard_cap token 不跨 epoch 累积；如果单次 IO 的 byte cost 大于每个 epoch 发放的 `bytes_cap`，该 IO 可能长期等不到足够 token。实际使用时应保证 `storage_quota_bytes * 0.1s >= max_single_io_size`，或在实现层拆分大 IO，或改成可累积 burst bucket。
 - 当前 hard_cap 已在单 task 微基准中验证；多 task hard-cap 公平性还需要进一步实验。
 
-### 10.3 Global borrow 是 intentional feature
+### 10.4 Global borrow 是 intentional feature
 
 global borrow 的目的就是 work conservation：
 
@@ -914,7 +966,7 @@ storage_quota_borrow_global = false
 
 关闭后，可以验证 task shared bucket 和 iokernel refill 的剩余效果。
 
-### 10.4 storage_quota_refill_us 目前不是全局 refill 周期
+### 10.5 storage_quota_refill_us 目前不是全局 refill 周期
 
 当前：
 
@@ -923,7 +975,7 @@ storage_quota_borrow_global = false
 
 如果未来希望动态调整 refill 周期，需要让 iokernel 也读取配置，或者将该参数写入共享配置区域。
 
-### 10.5 wake_epoch 仍不是完整事件唤醒
+### 10.6 wake_epoch 仍不是完整事件唤醒
 
 `QuotaInfo.wake_epoch` 会被 iokernel refill 递增。runtime wait loop 会先比较 wake_epoch；如果还没有变化，才短睡眠：
 
@@ -1194,6 +1246,28 @@ junction/fs/mytest/scripts/results/quota_hardcap_20260529_172140
   - `/home/syh/MyProj1/junction/scripts/build.sh`
   - `git diff --check` for quota-related files
 
+### 13.5 Round D: PM9A3 常量最小修正后验证
+
+结果目录：
+
+```text
+junction/fs/mytest/scripts/results/quota_minpatch_20260608_024009
+```
+
+该轮测试在将默认硬件容量改为单块 Samsung PM9A3 写侧保守值后执行。此次修改没有改变 storage submission path，只改变 quota enabled 时的默认硬件 budget。
+
+| case | mode | quota 配置 | 实测 MiB/s | 实测 IOPS | 结果 |
+|---|---:|---:|---:|---:|---|
+| off | disabled | disabled | 482.779 | 123591.382 | 正常路径 sanity 通过 |
+| iops500 | hard_cap | iops=500, bytes=1073741824 | 1.950 | 499.209 | 贴近 500 IOPS 目标 |
+| bw8m | hard_cap | bytes=8388608, iops=1000000 | 8.028 | 2055.253 | 贴近 8 MiB/s 目标 |
+
+结论：
+
+- quota disabled 路径未受硬件常量修改影响。
+- hard_cap 的显式 IOPS / bytes 配置仍按目标工作。
+- 当前默认硬件容量更适合单块 PM9A3 quota/isolation 实验；峰值性能实验仍建议关闭 quota。
+
 ## 14. 当前策略总结
 
 当前策略可以概括为三层 token 获取模型：
@@ -1226,6 +1300,10 @@ iokernel refill 则是 adaptive demand-based allocator：
 dual-mode storage quota allocator:
   elastic: adaptive, work-conserving, demand-driven sharing
   hard_cap: epoch-granularity per-task IO rate limiting
+
+dimensions:
+  iops: admission-level command-rate tokens
+  bytes: submitted-byte-rate tokens
 ```
 
 其中，elastic 是默认高性能模式；hard_cap 是显式限速模式。
@@ -1276,6 +1354,23 @@ Q_be
 5. 开启和关闭 global borrow 对比。
 
 这些实验才能证明 adaptive sharing 和 priority partition 是否符合预期。
+
+### 15.5 in-flight command quota
+
+当前 IOPS quota 限制 command rate，不限制 outstanding command count。若要避免某个 app 把 NVMe queue entry 瞬时占满，需要新增独立机制：
+
+1. 在 SPDK submission 前按 runtime / app acquire in-flight slot。
+2. 在 completion callback、`storage_softirq_one()` 或 async poll completion 路径 release slot。
+3. 对 batch submit，需要按真实提交成功的 command 数 acquire/release。
+4. 与 bytes quota 保持独立，避免把队列占用和带宽公平性混成一个策略。
+
+### 15.6 batch command-rate 计费
+
+`storage_read_aligned_batch()` 当前按整个 batch 计 1 个 IOPS token，但底层可能提交多个 SPDK read command。若该 API 用于正式 quota 实验，建议改为：
+
+1. IOPS cost 使用 `nr`，bytes cost 继续使用所有 request 的 LBA 总和。
+2. 若部分 batch submit 失败，只 refund 未提交成功的 command 和 bytes。
+3. 对 ShaoFS 封装层也要确认是否真正调用 runtime batch API，或只是循环调用标量 read。
 
 ## 16. 推荐的当前使用姿势
 
