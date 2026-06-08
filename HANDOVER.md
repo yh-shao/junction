@@ -75,6 +75,21 @@ shaoFS 是一个构建在 **Junction LibOS + Caladan uthread runtime** 之上的
 - 当前 `junction/fs/core.cc` 已恢复为默认 `init_block_cache();`；`build/CMakeCache.txt` 当前为 `SHAOFS_IO_PREEMPT=OFF`、`SHAOFS_CRASH_CONSISTENCY=ON`。本轮结束时确认无残留 `iokerneld` / `junction_run` / `fio` / `timeout` 进程。
 - 注意：本轮新增的 `sensitivity.md`、`plan.md`、`junction/fs/mytest/scripts/` 下脚本、`test_shaofs_cache_pressure_fallback.c` 和 `reports/blockcache_sensitivity_20260607_113134/` 在当前工作区是未跟踪文件；接手者需要决定是否纳入版本控制。
 
+### 1.8 2026-06-08 当前交接快照
+
+- 本轮主题转为 ShaoFS/Caladan storage quota 机制审阅、修正、per-app quota 实现和论文实验设计。详细设计说明见 `quota_policy.md`，完整过程计划见 `plan.md` Phase 1-17。
+- Caladan runtime-level quota 仍是外层、per-runtime 的 storage admission rate limiter；它不是硬件队列 outstanding/in-flight limiter。`storage_quota_admit()` 虽接收 read/write `op`，但当前 `(void)op`，实际仍按 `1 command + lba_count * block_size bytes` 扣共享 IOPS/bytes token。
+- `lib/caladan/inc/iokernel/quota.h` 的硬件常量已改为 Samsung PM9A3 单盘保守写侧值：`HARDWARE_IOPS=368000`、`HARDWARE_BW=1437MiB/s`；读侧测量值作为宏保留：`584000 IOPS`、`2279MiB/s`。当前共享读写 bucket 仍使用保守写侧值，read/write split 是后续工作。
+- Runtime 在 SPDK attach 完成后调用 `storage_quota_update_storage_capacity(storage_attached_dev_count)`，当 `storage_quota_iops/bytes` 或 `storage_app_quota_iops/bytes` 未显式配置时，默认 capacity 会按 attach 的盘数动态放大。`CONTROL_HDR_VERSION` 已 bump 到 19，`QuotaInfo` 新增 per-epoch `hardware_iops_cap` / `hardware_bytes_cap`。
+- 新增 ShaoFS app-level quota：`junction/fs/shaofs/app_quota.h/cc`，配置名为 `storage_app_quota_*`，作用于同一个 `junction_run` runtime 内的 Junction child process，key 为 `junction::myproc().get_pid()`。它在 `junction/fs/file.cc` 的 ShaoFS regular-file syscall dispatch 层收费，覆盖 user data `read/readv/pread/preadv/write/writev/pwrite/pwritev/pwritev2` 等路径；metadata、journal、background writeback 不计入 app quota。
+- App quota 支持两种模式：`hard_cap` 表示 `storage_app_quota_iops/bytes` 是每个 app 的独立上限；`elastic` 表示这些值是同一 runtime 内所有 active apps 的共享总容量，active app 平分，低需求/退出 app 的份额会在后续 epoch 内被其他 active app 借用。
+- App quota 热路径已经加入 per-Caladan-core、per-PID local token cache：`app_quota_local_entries[NCPU][kAppQuotaMaxApps]`。local token 预先从全局 per-app bucket 扣除，不额外创造 capacity；默认 batch 为 `64 IOPS` / `256KiB bytes`。不要改回 C++ `thread_local`，此前在 Junction syscall handler 中会崩溃；当前用 `kguard` 读取 `curr_cpu`。
+- 新增/复用 quota 测试程序：`test_shaofs_quota_rate.c`（单 app direct write rate/tick）、`test_shaofs_quota_multiproc.c`（单 runtime 内 `vfork+execv` 多 app）、`test_shaofs_quota_staggered.c`（长短 app work-conserving）、`shaofs_multiapp_randread_iops.c`（单 runtime 多 app 3 盘 random-read saturation）。
+- 论文型 quota 报告已生成：`reports/quota_report_1_hardcap_accuracy.md` 到 `reports/quota_report_6_burst_response.md`。其中 Report 5 证明 4 apps + elastic app quota 在 3 盘 4KB random read 下达到 `1,676,936 IOPS`，为单 app 3 盘 reference `1,693,489 IOPS` 的 `99.02%`，并把 max/min fairness 从 `1.0356` 改善到 `1.0085`。
+- Burst-load 报告 `reports/quota_report_6_burst_response.md` 显示：低速 8000 IOPS elastic quota 下，steady app 单独时约 `7997.6 IOPS`；3 个 burst apps 进入后进入约 4-way share；burst 退出后 steady app 恢复到约 `7997.9 IOPS`。200ms tick 补测显示进入/恢复大约在 `400-600ms` 级别完成，但该时间包含 fish/Junction process 启停开销。
+- 注意现场状态：本轮最后执行过三盘 `mkfs` 用于 burst-load 实验。若要复用 3 盘 128GiB random-read 数据集，需要重新运行 `shaofs_prepare_large_files 512 256M 1M 0`。本轮结束时已确认无残留 `iokerneld` / `junction_run` / quota benchmark 进程。
+- 当前 `build/CMakeCache.txt` 实测仍为 `SHAOFS_IO_PREEMPT=OFF`、`SHAOFS_CRASH_CONSISTENCY=ON`；`build/junction/caladan_test.config` 仍是 `runtime_kthreads 1`、`runtime_spinning_kthreads 0`、`runtime_guaranteed_kthreads 0`、`runtime_quantum_us 100`、`enable_storage 1`，且未写 `storage_pci_addrs`。
+
 ---
 
 ## 第二章：全局系统架构
@@ -306,6 +321,9 @@ junction/fs/shaofs/                    ← 我们的项目代码
 │                                        SpinGuardNP, kguard, atomic_read/write/inc/dec
 ├── dsa.h/cc                           ← Intel DSA/DML 初始化、direction-aware 异步 copy/copyv，
 │                                        硬件不可用或策略不满足时回退 CPU memcpy
+├── app_quota.h/cc                     ← ShaoFS per-app quota：按 Junction PID 对 regular-file user data I/O 做
+│                                        IOPS/bytes rate limiting，支持 hard_cap 和 elastic/work-conserving，
+│                                        并带 per-Caladan-core local token cache
 └── journal.h/cc                       ← metadata-only redo journal + dirty mount repair
                                          sync commit API + batched group commit + async home-block checkpoint + recovery scan
                                          journal_init/recover/mark_dirty/mark_clean,
@@ -317,12 +335,13 @@ junction/fs/shaofs/                    ← 我们的项目代码
 
 | 文件 | 职责 |
 |------|------|
-| **`junction/fs/file.cc`** | syscall dispatch: `usys_read/write/readv/pread64/preadv/pwrite64/fstat/fsync/lseek` 中检查 `SHAOFS` 模式并转发到 `my_*` 或 shaoFS direct readv fast path |
+| **`junction/fs/file.cc`** | syscall dispatch: `usys_read/write/readv/pread64/preadv/pwrite64/fstat/fsync/lseek` 中检查 `SHAOFS` 模式并转发到 `my_*` 或 shaoFS direct readv fast path；当前也在 ShaoFS regular-file data I/O dispatch 前调用 `shaofs_app_quota_wait()` |
 | **`junction/fs/core.cc`** | `usys_openat` 和 `usys_mkdir` 中用 `SHAOFS_REALPATH()` 识别 `FSHAO/path`、`FSHAO:/path` 并转发；O_DIRECT 打开 shaoFS 文件时构建 `DirectReadHint` |
 | **`junction/fs/file.h`** | `kFlagDirect=O_DIRECT`, `kFlagTruncate=O_TRUNC`, `FromFlags()`, `File` 类定义；当前 `File` 内嵌 shaoFS `DirectReadHint` |
 | **`junction/syscall/seccomp.cc`** | 安装 seccomp BPF；当前 allowlist 包含 Caladan `mlock` wrapper，并按 ioctl request 放行 `VFIO_IOMMU_MAP_DMA` / `VFIO_IOMMU_UNMAP_DMA`，用于 user-buffer DMA 注册 |
 | **`lib/caladan/inc/base/syscall.h` / `lib/caladan/base/syscall.S`** | Caladan 受控 Linux syscall wrapper；syscall 指令位于 `[base_syscall_start, base_syscall_end)`，供 Junction seccomp 按 IP 范围放行 |
-| **`lib/caladan/runtime/storage.c`** | SPDK submit/completion、storage softirq、user-buffer DMA 注册与 `storage_read_aligned()` / `storage_write_user_dma()` / `storage_read_aligned_batch()` |
+| **`lib/caladan/runtime/storage.c`** | SPDK submit/completion、storage softirq、user-buffer DMA 注册与 `storage_read_aligned()` / `storage_write_user_dma()` / `storage_read_aligned_batch()`；SPDK attach 后调用 `storage_quota_update_storage_capacity()` 使 runtime/app quota 默认 capacity 按盘数动态缩放 |
+| **`lib/caladan/runtime/quota.c` / `lib/caladan/inc/iokernel/quota.h`** | runtime-level storage quota 配置、admission、本地 token、iokernel 共享 quota state；当前硬件常量为 PM9A3 单盘保守写侧值，`QuotaInfo` 发布动态硬件 cap |
 | **`junction/kernel/signal.cc`** | Junction UINTR 入口；`InterruptNeeded()` 当前同时检查 preempt cede/yield 和 `storage_available_completions(k)` |
 | **`lib/caladan/inc/runtime/thread.h`** | `thread_t` 定义；当前新增 `runtime_fsbase_depth`，用于区分用户 FS base 与 runtime FS base 区域 |
 | **`lib/caladan/runtime/sched.c`** | uthread 调度与 FS base 保存/恢复；`thread_save_fsbase()` / `thread_fsbase_to_run()` 避免 shaoFS guard 内 park 时污染用户 TLS |
@@ -372,6 +391,10 @@ junction/fs/shaofs/                    ← 我们的项目代码
 | `test_shaofs_varmail_bottleneck.c` | 诊断 benchmark | 构造 varmail 类 append+fsync/open/read/delete 混合负载，用于定位 fsync/journal 开销 |
 | `test_shaofs_fsync_direct_verify.c` | 回归测试 | 验证 `fsync` 后 direct read 能看到 buffered write 的持久化数据 |
 | `shaofs_prepare_large_files.c` | 数据准备工具 | 在 ShaoFS 中顺序创建 `FSHAO:/fio128_large.<id>` 大文件；2026-06-01 用于准备 256 × 3575MiB near-full random-read 数据集 |
+| `test_shaofs_quota_rate.c` | Quota benchmark worker | 单 app 4KB/可配置 block size `O_DIRECT pwrite()` rate test；输出 `QUOTA_RATE_RESULT`，可选 `report_ms` 输出 `QUOTA_RATE_TICK`，用于 hard-cap、byte quota、burst/time-series 实验 |
+| `test_shaofs_quota_multiproc.c` | Quota multi-app controller | 在一个 `junction_run` runtime 内用 `vfork()+execv()` 启动多个 `test_shaofs_quota_rate` worker，用于验证 per-app hard-cap 和多 app fairness |
+| `test_shaofs_quota_staggered.c` | Quota work-conserving controller | 启动 long/short 两个 app，short app 提前退出，配合 tick 输出验证 elastic quota 是否把空闲份额转给 long app |
+| `shaofs_multiapp_randread_iops.c` | Quota / 3-disk benchmark | 在一个 `junction_run` runtime 内启动多个 app，每个 app 再创建 pthread 做 4KB `O_DIRECT pread()`；用于证明多 app + elastic quota 可接近用满 3 盘 random-read IOPS |
 | `shaofs_async_randread_iops.c` | 历史诊断 benchmark | 曾通过 `SHAOFS_IOC_ASYNC_RANDREAD` ioctl 直接进入 ShaoFS 内部 fixed-QD async randread benchmark；2026-06-02 清理后核心 ioctl dispatch 和实现已删除，当前该未跟踪测试源文件仅作为参考保留，不能直接代表现有功能 |
 
 ### 3.4 Benchmark 与补丁工作区文件
@@ -748,7 +771,7 @@ junction/fs/file.cc::usys_preadv() / usys_readv()
 
 当前边界条件：
 
-- 只覆盖 **shaoFS + O_DIRECT + readv/preadv**；`writev/pwritev` 仍走 Junction `File::Writev()`，未接入 shaoFS direct writev。
+- 批量路径只覆盖 **shaoFS + O_DIRECT + readv/preadv**。`writev/pwritev/pwritev2` 当前已在 `junction/fs/file.cc` 中接入 ShaoFS dispatch 并循环调用 `my_write()`，但它仍是逐 iovec 的标量写路径，没有实现类似 `readv/preadv` 的向量化批量 direct write。
 - 每个 iovec 必须满足 shaoFS direct DMA 合约：`iov_base` 4KB 对齐，`iov_len` 为 4KB 倍数，整体 offset 4KB 对齐。
 - 如果 inode 有 dirty buffered cache，或遇到 sparse hole / 非整块 EOF 片段，代码会走 `file_readv_direct_scalar()` fallback。
 - `storage_read_aligned_batch()` 只是“一次提交多个 read 后一次 park”；当前每个 `spdk_nvme_ns_cmd_read()` 仍按 SPDK 默认路径提交，未证明能减少 NVMe SQ doorbell/MMIO 次数。
@@ -1132,6 +1155,52 @@ return -1;
 - glibc/libc 函数可能隐式 syscall，例如 `personality()`、SysV semaphore、`timerfd`、`fork/wait`、`brk`、部分 pthread/timer 路径。Filebench/FIO 适配的大量工作就是绕开或降级这些 Junction 不支持的机制。
 - 如果 syscall 来自 runtime/libc 内部且不在允许路径中，常见表现是 `Trapped a Junction libc internal syscall`、`Unexpected syscall from Caladan`、`blocked syscall` 或直接退出。
 
+### 5.14 ShaoFS per-app quota 与 Caladan runtime quota
+
+当前存在两层 quota，必须区分：
+
+1. **Caladan runtime-level storage quota**：配置名 `storage_quota_*`，状态位于 `runtime_info->Q`，由 `lib/caladan/runtime/storage.c` 的 storage submit path 调用 `storage_quota_admit()`。这是每个 `junction_run` runtime 的外层 aggregate admission rate limiter，不区分同一 runtime 内的 Junction child process。
+2. **ShaoFS app-level quota**：配置名 `storage_app_quota_*`，实现在 `junction/fs/shaofs/app_quota.cc`，由 `junction/fs/file.cc` 在 ShaoFS regular-file user data syscall dispatch 前调用 `shaofs_app_quota_wait(junction::myproc().get_pid(), ...)`。这是同一个 `junction_run` runtime 内的 per-app / per-Junction-PID traffic control。
+
+配置项：
+
+```conf
+storage_quota_enabled true|false
+storage_quota_mode elastic|hard_cap
+storage_quota_borrow_global true|false
+storage_quota_iops <ops/sec>
+storage_quota_bytes <bytes/sec>
+
+storage_app_quota_enabled true|false
+storage_app_quota_mode elastic|hard_cap
+storage_app_quota_refill_us 100000
+storage_app_quota_iops <ops/sec>
+storage_app_quota_bytes <bytes/sec>
+```
+
+当前硬件默认值：
+
+- 单 PM9A3 测量值：read `584k IOPS / 2279MiB/s`，write `368k IOPS / 1437MiB/s`。
+- 因为当前 quota bucket 未拆分读/写，`HARDWARE_IOPS` / `HARDWARE_BW` 采用保守写侧值。
+- Runtime attach 完成后，`storage_quota_update_storage_capacity(dev_count)` 会把未显式配置的 runtime/app quota 默认 capacity 放大为 `单盘默认值 * dev_count`。显式配置值不会被覆盖。
+
+语义：
+
+- `hard_cap`：
+  - runtime-level quota：限制整个 runtime 的 aggregate storage rate；
+  - app-level quota：每个 app 独立获得配置的 `storage_app_quota_iops/bytes` 上限。
+- `elastic`：
+  - runtime-level quota：iokernel 按 demand/borrow/global pool 调整 runtime aggregate 配额；
+  - app-level quota：`storage_app_quota_iops/bytes` 是同一 runtime 内所有 active apps 的共享总 capacity，active apps 先平分，低需求或退出 app 的份额会在后续 epoch 内转给其他 active apps。
+
+实现细节和限制：
+
+- App quota 表固定为 `kAppQuotaMaxApps=256`；active 判定通过 epoch 和 `kAppQuotaIdleEpochs=2`。
+- App quota local fast path 使用 `app_quota_local_entries[NCPU][kAppQuotaMaxApps]`，按 Caladan `curr_cpu` 和 PID 缓存预扣 token；不要用 C++ `thread_local` 替代。
+- 每个 syscall 层 admission 的 command cost 为 `ceil(bytes / BLOCK_SIZE)`，byte cost 为请求字节数；`op` 当前仅作为接口参数，未拆成 read/write bucket。
+- 它覆盖 ShaoFS regular-file user data I/O，不覆盖 metadata、journal、background writeback、mkfs、raw storage async benchmark，也不是 NVMe queue-depth/in-flight limiter。
+- 如果 single I/O size 大于一个 epoch 的 byte quota，当前机制可能长时间等待；实验配置应保证 `per_epoch_bytes >= max_single_io_size`，或未来实现跨 epoch burst bucket / I/O split。
+
 ---
 
 ## 第六章：环境配置与运行指令
@@ -1209,6 +1278,94 @@ gcc -O2 junction/fs/mytest/<source.c> -o build/junction/mytest/<binary> -lpthrea
 # 结束后清理
 sudo pkill -9 iokerneld
 ```
+
+### 6.3A 运行 ShaoFS quota 实验
+
+本轮 quota 实验的正式报告和原始日志：
+
+```text
+reports/quota_report_1_hardcap_accuracy.md
+reports/quota_report_2_noisy_neighbor.md
+reports/quota_report_3_work_conserving.md
+reports/quota_report_4_hotpath_overhead.md
+reports/quota_report_5_3disk_saturation.md
+reports/quota_report_6_burst_response.md
+reports/quota_suite_20260608_085254/
+reports/quota_burst_20260608_095541/
+reports/multiapp_3disk_saturation_20260608_075536/
+```
+
+编译测试程序：
+
+```bash
+cd /home/syh/MyProj1/junction
+./scripts/build.sh
+mkdir -p build/junction/mytest
+gcc -O2 -Wall -Wextra junction/fs/mytest/test_shaofs_quota_rate.c \
+  -o build/junction/mytest/test_shaofs_quota_rate -lpthread
+gcc -O2 -Wall -Wextra junction/fs/mytest/test_shaofs_quota_multiproc.c \
+  -o build/junction/mytest/test_shaofs_quota_multiproc -lpthread
+gcc -O2 -Wall -Wextra junction/fs/mytest/test_shaofs_quota_staggered.c \
+  -o build/junction/mytest/test_shaofs_quota_staggered -lpthread
+gcc -O2 -Wall -Wextra junction/fs/mytest/shaofs_multiapp_randread_iops.c \
+  -o build/junction/mytest/shaofs_multiapp_randread_iops -lpthread
+```
+
+单 app hard-cap 精度示例：
+
+```conf
+runtime_kthreads 2
+runtime_spinning_kthreads 0
+runtime_guaranteed_kthreads 0
+runtime_priority lc
+runtime_quantum_us 100
+enable_storage 1
+storage_pci_addrs 0000:5b:00.0,0000:5a:00.0,0000:b9:00.0
+storage_quota_enabled false
+storage_app_quota_enabled true
+storage_app_quota_mode hard_cap
+storage_app_quota_refill_us 100000
+storage_app_quota_iops 2000
+storage_app_quota_bytes 10737418240
+```
+
+运行模板：
+
+```bash
+cd /home/syh/MyProj1/junction
+echo "syh2syh" | sudo -S bash /home/syh/mkfs/mkfs.sh \
+  0000:5b:00.0 0000:5a:00.0 0000:b9:00.0
+
+echo "syh2syh" | sudo -S lib/caladan/iokerneld ias > iokernel.log 2>&1 &
+sleep 3
+
+cd build/junction
+echo "syh2syh" | sudo -S timeout 35s ./junction_run <quota_config> -- \
+  mytest/test_shaofs_quota_rate 6 4 64 1000
+
+echo "syh2syh" | sudo -S pkill -x iokerneld
+```
+
+单 runtime 多 app 推荐两种启动方式：
+
+- `test_shaofs_quota_multiproc`：C controller 使用 `vfork()+execv()`，更适合固定 worker 数和避免 shell 语义干扰。
+- `/usr/bin/fish -c 'cmd &; cmd &; wait'`：fish 使用 `posix_spawn()` 路径，适合模拟同一 Junction 容器内多个后台应用。当前机器已安装 fish 3.7.0。`/bin/sh` 后台任务路径在 Junction 中可能触发 unsupported fork，不建议用于正式 quota 实验。
+
+突发负载示例：
+
+```bash
+echo "syh2syh" | sudo -S timeout 30s ./junction_run app_elastic_burst8k_k2_3disk.config -- \
+  /usr/bin/fish -c 'mytest/test_shaofs_quota_rate 10 4 64 1000 &; sleep 3; for i in (seq 1 3); mytest/test_shaofs_quota_rate 3 4 64 1000 &; end; wait'
+```
+
+3 盘 saturation 实验需要先准备 128GiB 数据集：
+
+```bash
+echo "syh2syh" | sudo -S timeout 420s ./junction_run quota_off_k2.config -- \
+  mytest/shaofs_prepare_large_files 512 256M 1M 0
+```
+
+注意：本轮最后做 burst 实验时已经重新 `mkfs`，因此 `reports/multiapp_3disk_saturation_20260608_075536/` 中的历史 128GiB 数据集不再保证仍在盘上；若要重跑 Report 5，必须重新 prepare。
 
 ### 6.4 编译并运行 `IO_PREEMPT` 针对性测试
 
@@ -2032,6 +2189,30 @@ Caladan 的 `spin_lock()` 只是 raw busy-wait，不会自动禁止 uthread 抢�
 
 实验结束现场状态：目标盘已恢复 Linux `nvme` 驱动，`/dev/nvme2n1` 没有文件系统签名，并已被 SPDK 顺序写满过。后续文件系统实验必须重新格式化。
 
+### 7.22 GOTCHA 21：Quota 是速率控制，不是完整硬件队列保护机制
+
+当前项目中有两层 quota，命名相近但语义不同：
+
+- `storage_quota_*` 是 Caladan runtime-level quota，作用域是一个 `junction_run` runtime 的总 storage submit rate。
+- `storage_app_quota_*` 是 ShaoFS app-level quota，作用域是同一个 `junction_run` runtime 内的 Junction child process，key 为 `junction::myproc().get_pid()`。
+
+不要把它们混用，也不要同时打开后直接把结果解释为“per-app quota 单独效果”。论文中如果要展示一个容器内多 app 的流控，应优先打开 `storage_app_quota_enabled true`，并把 `storage_quota_enabled false` 作为默认，除非实验目标就是研究外层 runtime quota。
+
+关于“IOPS quota 是否等价于 command quota”：
+
+- 对 4KB direct read/write workload，当前 `junction/fs/file.cc::ShaoFSAppQuotaCommands(bytes)` 用 `ceil(bytes / BLOCK_SIZE)` 计 command cost，因此 IOPS quota 可以作为 command-rate quota 使用。
+- 这仍然不是 outstanding/in-flight command quota。它限制单位时间发出的 command 数，不限制任一时刻 NVMe queue 中未完成 command 的数量；如果目标是“防止少数 app 瞬间把硬件队列深度打满”，还需要单独设计 queue-depth / in-flight admission。
+- runtime-level `storage_quota_admit()` 也按 `1 command + lba_count * block_size bytes` 扣 token，本质同样是 rate limiter。
+
+其他限制：
+
+- 当前 quota 不区分读写。`ShaoFSAppQuotaOp` 已传入 read/write，但 `app_quota.cc::shaofs_app_quota_wait()` 里当前 `(void)op`；Caladan runtime-level quota 也没有 read/write bucket split。`HARDWARE_IOPS` / `HARDWARE_BW` 因此使用 PM9A3 保守写侧值。
+- App quota 只覆盖 ShaoFS regular-file user data syscall dispatch：`read/readv/pread/preadv/write/writev/pwrite/pwritev/pwritev2` 等。metadata、journal、block-cache background writeback、mount/recovery 不计入 per-app quota。
+- App quota 热路径使用 Caladan `curr_cpu` 下的 `app_quota_local_entries[NCPU][kAppQuotaMaxApps]`，不是 C++ `thread_local`。不要为了“线程本地缓存”改回 `thread_local`；此前在 Junction syscall handler 路径中会崩溃。
+- `storage_app_quota_refill_us` 会影响 app-level quota 的 epoch 换算；runtime-level `quota_rate_to_epoch()` 当前仍使用 `QUOTA_DEFAULT_REFILL_US` 做 token 换算，`cfg_storage_quota_refill_us` 主要影响等待 sleep/poll。若要把 runtime-level refill period 作为正式可调参数，需要重新审计并统一 iokernel/runtime 的 epoch 语义。
+- 如果 byte quota 的单 epoch token 小于单次 I/O size，当前实现可能长时间等待。实验配置应保证 `storage_app_quota_bytes * refill_us / 1e6 >= max_single_io_size`。
+- 做 ShaoFS peak IOPS/bandwidth 对比时应关闭 quota；quota 是 isolation/traffic-control 机制，不应混入“文件系统最快路径”数据，除非实验目标明确是隔离与公平性。
+
 ---
 
 ## 第八章：当前代码状态与测试结果
@@ -2611,6 +2792,97 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 - 唯一失败点为 `8192/1024/r1`，per-shard capacity 只有 8 blocks。prepare log 中出现 metadata cache pressure：`alloc_blocks failed to get bitmap handle for gid=5`、`bmap_lookup_extent() Failed to get indirect block [2153]`，FIO 在 `end_fsync` 报 `Input/output error`。同一参数的 r2/r3 成功，说明这是极端边界不稳定点，不是默认配置问题。
 - 本轮结束时 `core.cc` 已恢复为默认 `init_block_cache();`，并通过 `RESTORE_BUILD=1` 重建默认二进制。
 
+### 8.15 2026-06-08 Quota 机制与实验结果
+
+本轮完成了 ShaoFS/Caladan quota 的代码审阅、策略文档、per-app quota 实现和 6 份论文型实验报告。正式报告路径：
+
+```text
+reports/quota_report_1_hardcap_accuracy.md
+reports/quota_report_2_noisy_neighbor.md
+reports/quota_report_3_work_conserving.md
+reports/quota_report_4_hotpath_overhead.md
+reports/quota_report_5_3disk_saturation.md
+reports/quota_report_6_burst_response.md
+```
+
+原始 artifact 目录：
+
+```text
+reports/quota_suite_20260608_085254/
+reports/quota_burst_20260608_095541/
+reports/multiapp_3disk_saturation_20260608_075536/
+```
+
+**实现状态**：
+
+- runtime-level quota 仍由 Caladan storage submit path 使用，作用域是一个 runtime 的 aggregate storage admission rate；`QuotaInfo` 已新增按 attach 盘数计算的 `hardware_iops_cap` / `hardware_bytes_cap`，`CONTROL_HDR_VERSION=19`。
+- app-level quota 新增于 `junction/fs/shaofs/app_quota.h/cc`，在 `junction/fs/file.cc` 的 ShaoFS regular-file user data syscall dispatch 前调用，按 Junction PID 进行 per-app token accounting。
+- `storage_quota_iops/bytes` 与 `storage_app_quota_iops/bytes` 未显式配置时，会在 SPDK attach 完成后根据 `storage_attached_dev_count` 扩展为 `单盘默认值 * 盘数`。
+- app-level quota 支持 `hard_cap` 和 `elastic`。`hard_cap` 中配置值是每个 active app 的独立上限；`elastic` 中配置值是所有 active apps 共享的总容量，active apps 平分，低需求 app 的份额可被其他 app 借用。
+- app quota 采用 per-Caladan-core、per-PID local token cache 后，高速 3 盘读路径开销降到接近关闭 quota。
+
+**Report 1: hard-cap accuracy**
+
+| 配置 | 实测 | 结论 |
+|------|------|------|
+| quota off baseline | `125,589.333 IOPS`, `490.583 MiB/s` | 单 app 4KB direct write baseline |
+| `storage_app_quota_iops=500` | `500.162 IOPS` | 误差 `+0.032%` |
+| `storage_app_quota_iops=2000` | `1999.883 IOPS` | 误差 `-0.006%` |
+| `storage_app_quota_bytes=16MiB/s`, 4KB | `4089.565 IOPS`, `15.975 MiB/s` | byte quota 误差 `-0.156%` |
+| `storage_app_quota_bytes=64MiB/s`, 64KB | `1020.126 IOPS`, `63.758 MiB/s` | byte quota 误差 `-0.378%` |
+
+结论：当前 app-level hard-cap 对 IOPS 和 byte-rate 的限制足够精确。
+
+**Report 2: mixed-app bandwidth isolation**
+
+- workload：1 个 64KB writer + 3 个 4KB writers，同一个 `junction_run` runtime 内并发。
+- quota off 时本轮并未出现明显 noisy-neighbor collapse：aggregate 为 `323,379.770 IOPS` / `1659.430 MiB/s`，因此该实验不能强行解释为“受害者被打垮”。
+- app byte hard-cap `16MiB/s` 后，64KB app 被限制到约 `15.554 MiB/s` / `248.856 IOPS`，3 个 4KB app 分别约 `15.7-15.8 MiB/s` / `4030-4056 IOPS`，aggregate 为 `62.890 MiB/s`。
+- 结论：它证明 byte quota 可以做带宽份额控制；若论文需要强 noisy-neighbor 故事，应另设会真正产生竞争的 latency/p99 或混合读写实验。
+
+**Report 3: work-conserving elastic quota**
+
+- 配置：elastic `storage_app_quota_iops=8000`，long app 运行 6s，short app 运行 2s。
+- 两个 app 同时 active 阶段，long app 平均 `4139.959 IOPS`，接近 2-way share。
+- short app 退出后，long app post-exit 平均 `7898.209 IOPS`，恢复到接近总 capacity。
+- 结论：elastic 模式具备 work-conserving 行为，空闲份额能转移给仍 active 的 app。
+
+**Report 4: hot-path overhead**
+
+| 配置 | Aggregate IOPS | 相对 quota off |
+|------|---------------:|---------------:|
+| quota off, 3 disks | `1,686,414.917` | `100%` |
+| app quota no local cache, 1.8M cap | `1,529,993.167` | `90.72%` |
+| app quota no local cache, 3.0M cap | `1,563,593.167` | `92.72%` |
+| app quota local cache, 1.8M cap | `1,676,936.250` | `99.44%` |
+| app quota local cache, 3.0M cap | `1,677,590.417` | `99.48%` |
+
+结论：如果没有 local token cache，app quota 会在 3 盘高 IOPS 路径上带来明显锁/全局状态开销；当前 per-core local cache 是必要优化。local cache 加入后，2k hard-cap sanity 仍能把各 app 限在约 `1956-1999 IOPS`，没有破坏低速精确限速。
+
+**Report 5: 3-disk saturation with per-app quota**
+
+- 数据集：512 个 256MiB 文件，总计 128GiB；设备为 `0000:5b:00.0`、`0000:5a:00.0`、`0000:b9:00.0`；`runtime_kthreads=2`。
+- 运行日志显示动态容量按 3 盘扩展：`devs=3`、`hardware_iops=1104000`、`hardware_bytes=4520411136`。
+- 单 app reference：`1,693,489.496 IOPS` / `6615.193 MiB/s`。
+- 4 app quota off：`1,686,414.917 IOPS` / `6587.558 MiB/s`，为 reference 的 `99.58%`，fairness `max/min=1.035561`、`cv=0.013938`。
+- 4 app elastic app quota：`1,676,936.250 IOPS` / `6550.532 MiB/s`，为 reference 的 `99.02%`、quota-off 的 `99.44%`，fairness 改善到 `max/min=1.008508`、`cv=0.003290`。
+- 结论：当前 app-level elastic quota 可以在多 app 场景下基本用满 3 盘，同时保持更好的 per-app fairness。
+
+**Report 6: burst response**
+
+- 配置：elastic `storage_app_quota_iops=8000`，1 个 steady app 先运行，t=3s 左右启动 3 个 burst apps，burst app 运行约 3s 后退出。
+- steady-only 阶段 t=0-3s：`7997.593 IOPS`。
+- burst-active 阶段 steady app 降到 `2186.999 IOPS`，aggregate burst intervals 约 `7907.820`、`7743.288`、`7796.951 IOPS`，接近 4-way sharing。
+- recovery 阶段 t=6-10s steady app 为 `7558.274 IOPS`；t=7-10s late recovery 为 `7997.859 IOPS`。
+- 200ms tick 补测显示降档/恢复大约在 `400-600ms` 级别完成，但该时间包含 fish/Junction app 启停开销。
+- 结论：当前 elastic quota 能处理突发 app 加入/退出，并在低速配置下保持总体 capacity 附近运行；如果论文要展示更平滑曲线，建议直接画 steady app IOPS time-series、aggregate IOPS time-series、active app count/ideal share 三条图。
+
+**复现实验注意事项**：
+
+- 本轮最后一次 burst 实验执行过三盘 `mkfs`，会破坏 128GiB random-read 数据集；复跑 Report 5 前必须重新准备大文件。
+- 运行多 app 时优先使用 `test_shaofs_quota_multiproc` 或 fish 3.7 的 `posix_spawn` 路径；`/bin/sh` 后台任务可能触发 Junction 不支持的 fork 路径。
+- quota 报告中的复现命令和具体 config 已写在对应 `reports/quota_report_*.md`，下一轮应以这些报告为准。
+
 ---
 
 ## 第九章：已知缺陷与待办事项
@@ -2637,7 +2909,7 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 18. **FxMark 多 worker smoke 不是多核扩展性结果**：2026-05-15 跑 FxMark 时的 `build/junction/caladan_test.config` 只有 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`，所以 `--ncore 8` 并不表示 Junction/shaoFS 使用了 8 个 runtime kthreads。2026-05-19 当时 config 曾改为 `runtime_kthreads=10` / `runtime_spinning_kthreads=0` / `runtime_quantum_us=100`；2026-05-20 当前 config 又已改为 `runtime_kthreads=1` / `runtime_spinning_kthreads=1`。正式多核实验必须重新记录并验证当前 config。
 19. **`sync()` 是全局 flush，不是 clean unmount**：`usys_sync()` 当前调用 `shaofs_sync_all()` 刷写脏状态，但不会调用 `journal_mark_clean()`，也不会清除 `runtime_info->spdk_uipi`。如果测试依赖 clean shutdown 语义，仍应让 `junction_run` 正常退出走 `final_flush()`。
 20. **透明底层 read submit batching 实验已回退**：2026-05-17 的 pending-submit batching 在 128-job FIO 上没有提升，`delay_cmd_submit` 又导致初始化阶段 timeout。当前保留的是显式 `readv/preadv` batch read；不要把已回退的 `SHAOFS_STORAGE_READ_BATCH` 环境变量或 pending-list 设计当作现有功能。
-21. **`writev/pwritev` 尚未接入 shaoFS direct 路径**：当前 `readv/preadv` 对 shaoFS direct fd 有专门 dispatch；`writev/pwritev/pwritev2` 仍调用 Junction `File::Writev()`，没有走 `my_write()` / `file_write_direct()`。如果 FIO 改用 writev/pwritev engine 或混合写场景，需要先实现并验证 shaoFS dispatch。
+21. **`writev/pwritev` 已接入 ShaoFS 标量写，但没有批量 direct write**：当前 `readv/preadv` 对 shaoFS direct fd 有 `file_readv_direct()` 批量路径；`writev/pwritev/pwritev2` 已在 `junction/fs/file.cc` 中对 ShaoFS fd 循环调用 `my_write()`，可以走 direct write，但仍是逐 iovec 标量路径。若 FIO 或应用使用大 iovec 数量写负载，后续可设计 `file_writev_direct()` 或批量 submit，但必须先验证 O_APPEND、partial write 和 direct/cache coherency。
 22. **Journal checkpoint 正确性约束不能破坏**：当前 `journal_commit_blocks()` 仍是同步 home-block checkpoint；但 `journal_commit_single_batched()` / `bc_flush_block_batched()` 已使用 async checkpoint lane。维护时必须保留 slot-busy 等待、checkpoint task 的 image copy、`bc_clean_block_if_unchanged()` 和 final/sync 中的 `journal_drain_checkpoint()`，保证同一 metadata block 不会被旧事务镜像乱序覆盖新事务镜像，也不能在 home checkpoint 完成前把 cache entry 误当作 clean。
 23. **`fsync` dirty range 依赖所有元数据变更正确递增 `inode_dirty_seq`**：新增会影响 inode 盘上元数据的路径时必须调用 `mark_inode_metadata_dirty()`；否则 clean fsync 快路径可能误判 inode 不需要刷写。
 24. **后台 data writeback 只应覆盖适合的 data path**：当前 large EOF/batch write path 会调用 `bc_mark_data_block_dirty()` 入队，小块标量写主要只调用 `bc_mark_block_dirty()`。不要为了“统一接口”把所有小写都强制入队；这会增加队列锁、后台 I/O 和读主导 Filebench 场景的干扰。
@@ -2653,6 +2925,12 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 34. **BlockCache per-shard capacity 极小时仍可能失败**：2026-06-07 修复后，默认 `65536/256` 和多数小 shard-capacity 组合可正常运行，但 `8192/1024`（每 shard 8 blocks）在完整矩阵中仍有 1/3 次 prepare failure。根因在 metadata block（bitmap/indirect extent）也需要 cache handle；当前 fallback 只覆盖 regular data block，不覆盖 metadata journal/cache 路径。该配置应视为极端边界，不建议作为默认或推荐参数。
 35. **BlockCache pressure retry 不能随意扩大为全局 flush/checkpoint**：`bc_get_handle()` 当前只在失败时有限 retry/yield，不做 `bc_flush_all()` 或 checkpoint。若在持有 block rw lock 的路径中递归触发全局 flush，可能引入自等待、死锁或严重尾延迟。
 36. **Sensitivity 脚本和最终报告当前仍是未跟踪文件**：`junction/fs/mytest/scripts/run_shaofs_blockcache_sensitivity.sh`、`summarize_blockcache_sensitivity.py`、`junction/fs/mytest/test_shaofs_cache_pressure_fallback.c`、`sensitivity.md`、`reports/blockcache_sensitivity_20260607_113134/` 当前在主仓库中未跟踪。若将 sensitivity 作为论文或长期回归资产，应纳入版本控制或迁移到明确的 artifact 目录。
+37. **Quota 仍是共享读写 bucket**：runtime-level 和 app-level quota 都没有 read/write split。`ShaoFSAppQuotaOp` 当前只传递操作类型，`shaofs_app_quota_wait()` 中未使用；`HARDWARE_IOPS` / `HARDWARE_BW` 采用 PM9A3 写侧保守值。因此读密集实验若用默认 quota，可能低于硬件读能力；若要论文中讨论读写差异，需要实现并验证 read/write-aware quota。
+38. **Quota 是 rate limiter，不是 in-flight queue-depth limiter**：当前 IOPS quota 可限制 command rate，不能限制任一时刻硬件队列中 outstanding command 数。如果目标是避免单个 app 瞬间占满 NVMe queue，需要新增 per-app/per-runtime outstanding credit 或 queue-depth admission。
+39. **App quota 未覆盖 metadata/journal/background writeback**：当前 app-level quota 在 ShaoFS regular-file user-data syscall dispatch 前收费，不对目录元数据、inode/bitmap/journal 写、BlockCache 后台 data writeback、mount/recovery 收费。论文中应把它描述为 user data I/O traffic control，而不是完整文件系统内部 I/O accounting。
+40. **Runtime-level `storage_quota_refill_us` 语义尚未完全统一**：当前 `storage_quota_wait()` 会用 `cfg_storage_quota_refill_us` 控制 sleep/poll 上限，但 runtime-level `quota_rate_to_epoch()` 仍按 `QUOTA_DEFAULT_REFILL_US` 换算 token；app-level quota 的 `app_quota_rate_to_epoch()` 则使用 `storage_app_quota_refill_us()`。若要把 runtime-level refill period 作为正式可调参数，需要统一 runtime/iokernel 的 epoch 换算和文档。
+41. **App quota 表容量固定为 256 个 PID**：`kAppQuotaMaxApps=256`，满表时会复用最旧 entry。当前实验 app 数远低于该上限；若未来做大量短进程或压力测试，需要补充 entry eviction/复用正确性测试。
+42. **3 盘 128GiB quota saturation 数据集已被最后一次 mkfs 清掉**：本轮 burst 实验最后执行过三盘 `/home/syh/mkfs/mkfs.sh`。复跑 `reports/quota_report_5_3disk_saturation.md` 前必须重新执行 `shaofs_prepare_large_files 512 256M 1M 0` 准备数据集。
 
 ### 9.2 优先待办任务
 
@@ -2787,12 +3065,56 @@ junction/fs/mytest/scripts/results/filebench_compare_plan2_final_varmail_rerun_2
 - 对最终论文数据建议至少再做一轮完整矩阵重复，或固定最佳/默认/边界点做更多 repeats，避免单次 1/3 prepare failure 或运行时机器负载影响结论。
 - 若未来希望支持 `8192/1024` 这类 per-shard=8 的极端配置，需要设计 metadata handle fallback 或 metadata pin budget；但必须先证明不会破坏 journal/checkpoint 正确性和默认性能。
 
+**Task 23: 完成 read/write-aware quota**
+- 先明确策略：读/写分别使用独立 IOPS bucket 和 bytes bucket，还是只按操作类型选择不同硬件默认值。当前 PM9A3 测量值为 4KB read `584K IOPS` / `2279MiB/s`，write `368K IOPS` / `1437MiB/s`。
+- 扩展 runtime-level `QuotaInfo` 和 app-level `AppQuotaEntry`，避免读密集 workload 被写侧保守默认值限制。
+- 更新 `quota_policy.md` 和所有 quota report 的配置说明，明确读/写混合时的公平性定义。
+- 回归 Report 1/3/5/6，并增加读写混合 workload，确认读写拆分不会破坏 hard-cap 精度、elastic fairness 和 3 盘 saturation。
+
+**Task 24: 如需保护硬件队列，设计 in-flight command quota**
+- 当前 IOPS quota 只能限制 command rate，不能限制 outstanding queue depth。
+- 如果论文或系统设计需要“防止少数 app 把 NVMe hardware queue 打满”，应在 ShaoFS direct submit 或 Caladan storage submit 层增加 per-app/per-runtime in-flight credit。
+- 设计时必须处理 completion refund、cancel/error path refund、batch read 多请求 refund、direct write 和 cached writeback 的归属问题。
+- 指标应包含 max/avg outstanding、p99 latency、throughput、公平性和是否 work-conserving；不能只看平均 IOPS。
+
+**Task 25: 固化 quota 论文图表与自动化分析脚本**
+- 为 Report 1 画 cap accuracy bar/line 图：x 轴为配置 cap，y 轴为实测值和误差。
+- 为 Report 3/6 画 time-series：per-app IOPS、aggregate IOPS、active app count 和 ideal share。
+- 为 Report 4 画 overhead bar 图：quota off、no local cache、local cache 的 aggregate IOPS 和相对 overhead。
+- 为 Report 5 画 3-disk saturation/fairness 图：single-app reference、4-app quota off、4-app elastic quota 的 aggregate IOPS，以及 per-app IOPS/fairness max-min 或 CV。
+- 建议把解析 `QUOTA_RATE_RESULT` / `QUOTA_RATE_TICK` / 3-disk benchmark 输出的脚本纳入 `junction/fs/mytest/scripts/` 或 `reports/`，避免论文图表手工整理出错。
+
+**Task 26: 设计更强的 noisy-neighbor/latency quota 实验**
+- 当前 Report 2 证明了 byte-share control，但 quota off baseline 没有明显 victim collapse，不适合作为强 noisy-neighbor 故事。
+- 可设计 latency-sensitive small read app + bandwidth-heavy large write app，记录 p50/p99/p999 latency、吞吐和公平性。
+- 也可引入 bursty writer，观察 app quota 是否保护 steady read 的尾延迟。
+- 实验前要固定盘数、quota 模式、是否启用 runtime-level quota、是否使用 O_DIRECT、文件大小和 LBA 已写状态。
+
+**Task 27: 决定 quota 代码、报告和 artifact 的版本控制策略**
+- 当前 `junction/fs/shaofs/app_quota.h/cc`、quota 测试程序、`quota_policy.md`、`reports/quota_report_*.md` 和结果目录中有未跟踪文件；接手者应先用 `git status --short` 核对。
+- 若 quota 是论文核心机制，建议纳入源码、测试源、报告 Markdown 和必要的复现脚本；大体积原始日志可放在明确 artifact 目录并用 `.gitignore`/README 管理。
+- 提交前避免把临时 config、二进制、超大日志或过时的失败尝试混入正式资产。
+
 ---
 
 ## 第十章：文件修改历史总览
 
 | 文件 | 修改类型 | 说明 |
 |------|----------|------|
+| `junction/fs/shaofs/app_quota.h` / `app_quota.cc` | New feature | 2026-06-08 新增 ShaoFS per-app quota：按 Junction PID 对同一 `junction_run` runtime 内多个 app 的 regular-file user data I/O 做 IOPS/bytes token 控制；支持 hard-cap 与 elastic 模式，含 per-Caladan-core local token cache |
+| `junction/fs/file.cc` | Feature + quota integration | 2026-06-08 在 ShaoFS regular-file data syscall dispatch 前调用 `shaofs_app_quota_wait()`；当前覆盖 `read/readv/pread/preadv/write/writev/pwrite/pwritev/pwritev2` 等用户数据路径，按 `ceil(bytes/4KB)` 估算 command cost |
+| `lib/caladan/inc/iokernel/quota.h` | Quota policy constants + ABI state | 2026-06-08 将硬件常量改为 PM9A3 单盘保守写侧默认值，同时保留读侧测量宏；`QuotaInfo` 新增 per-epoch `hardware_iops_cap` / `hardware_bytes_cap` |
+| `lib/caladan/runtime/quota.c` | Quota config + capacity scaling | 2026-06-08 新增 `storage_app_quota_*` 配置变量/getter；`storage_quota_update_storage_capacity(dev_count)` 根据 attach 盘数扩展未显式配置的 runtime/app quota 默认 capacity |
+| `lib/caladan/runtime/cfg.c` / `lib/caladan/inc/runtime/storage.h` / `lib/caladan/runtime/defs.h` | Quota config plumbing | 2026-06-08 解析并导出 `storage_app_quota_enabled/mode/refill_us/iops/bytes`，供 ShaoFS app quota 使用 |
+| `lib/caladan/inc/iokernel/control.h` | ABI bump | 2026-06-08 `CONTROL_HDR_VERSION=19`，原因是 `QuotaInfo` 增加 runtime storage-capacity-derived hardware caps |
+| `junction/fs/CMakeLists.txt` | Build | 2026-06-08 把 `shaofs/app_quota.cc` 纳入 Junction fs library 构建 |
+| `junction/fs/mytest/test_shaofs_quota_rate.c` | New benchmark | 2026-06-08 单 app `O_DIRECT pwrite()` quota rate worker；输出 `QUOTA_RATE_RESULT`，可选按 tick 输出 `QUOTA_RATE_TICK`，用于 hard-cap、byte quota 和 burst/time-series 实验 |
+| `junction/fs/mytest/test_shaofs_quota_multiproc.c` | New benchmark controller | 2026-06-08 在单个 `junction_run` runtime 内用 `vfork()+execv()` 启动多个 quota worker，验证 per-app hard-cap 和公平性 |
+| `junction/fs/mytest/test_shaofs_quota_staggered.c` | New benchmark controller | 2026-06-08 启动长短 app，short 提前退出，用于验证 elastic quota 的 work-conserving 行为 |
+| `junction/fs/mytest/shaofs_multiapp_randread_iops.c` | Benchmark | 2026-06-08 单 runtime 多 app、多 pthread 的 3 盘 4KB `O_DIRECT pread()` saturation benchmark；用于 Report 4/5 |
+| `quota_policy.md` | Design doc | 2026-06-08 记录当前 runtime/app quota 策略、PM9A3 常量选择、per-app 语义、work-conserving 语义和后续 read/write split / in-flight quota 方向 |
+| `reports/quota_report_1_hardcap_accuracy.md` 到 `quota_report_6_burst_response.md` | Experiment reports | 2026-06-08 quota 论文型实验报告：hard-cap 精度、mixed-app bandwidth share、work-conserving、hot-path overhead、3-disk saturation、burst response |
+| `reports/quota_suite_20260608_085254/` / `reports/quota_burst_20260608_095541/` / `reports/multiapp_3disk_saturation_20260608_075536/` | Experiment artifacts | 2026-06-08 quota 原始日志和结果目录；Report 5 证明 4-app elastic quota 达到 3 盘 single-app reference 的 `99.02%`，Report 6 记录 burst 进入/恢复的 tick 数据 |
 | `junction/fs/shaofs/blockCache.cc` / `blockCache.h` | Correctness + robustness | 2026-06-07 BlockCache pressure 修复：`bc_get_handle()` 失败时执行有限 drain/yield/retry；新增 `bc_shard_capacity()` 暴露 per-shard capacity，供文件 I/O 批处理限流 |
 | `junction/fs/shaofs/file.cc` | Correctness + pressure fallback | 2026-06-07 新增 regular data block uncached read/write fallback；read batch 和 existing-block overwrite batch 按 shard capacity 限流；new-block append batch 保持宽批量避免 extent 碎片；部分写失败返回改为明确负 errno |
 | `junction/fs/mytest/test_shaofs_cache_pressure_fallback.c` | New regression test | 2026-06-07 新增小 BlockCache shard-capacity 压力正确性测试，默认 128 pthread 写/read/校验私有文件 |
@@ -3020,3 +3342,21 @@ junction/fs/mytest/scripts/run_core_count_sweep.sh \
 - LevelDB smoke：未修改 LevelDB + ShaoFS mmap 后，`/tmp/leveldb_unpatched_with_shaofs_mmap_20260606_022413/smoke.log` status 0，输出 `leveldb shaofs smoke ok`。
 - YCSB-cpp + unmodified LevelDB：详细复现步骤和矩阵结果在 `test.md`。最后一次 Workload A full rerun `/tmp/ycsb_final_rerun_20260606_023919`：load status 0、throughput `42100 ops/sec`；run status 0、throughput `27890.8 ops/sec`。
 - 仍需注意：ShaoFS mmap 是 read-only eager-copy snapshot，只为 LevelDB table read 场景服务；不能据此声称 ShaoFS 已支持完整 POSIX mmap。
+
+## 2026-06-08 Quota Review and Per-App Traffic Control
+
+- 本轮从用户提出的 quota 问题出发，完成了当前 Caladan runtime-level quota 的语义审阅：它是 per-runtime storage admission rate limiter，不是 per-app 机制，也不是 in-flight hardware queue limiter。
+- PM9A3 单盘测量值已写入 `lib/caladan/inc/iokernel/quota.h`：读侧 `584000 IOPS` / `2279MiB/s`，写侧 `368000 IOPS` / `1437MiB/s`。当前读写共享 bucket 使用写侧保守值；read/write-aware quota 是后续任务。
+- Runtime 在 storage attach 后会调用 `storage_quota_update_storage_capacity(storage_attached_dev_count)`，未显式配置的 runtime/app quota 默认值按盘数放大。三盘日志中已观察到 `hardware_iops=1104000`、`hardware_bytes=4520411136`。
+- 新增 `junction/fs/shaofs/app_quota.h/cc`，实现一个 `junction_run` 内的 per-Junction-PID app quota；配置命名空间为 `storage_app_quota_*`。该机制只统计 ShaoFS regular-file user data I/O，不覆盖 metadata/journal/background writeback。
+- `junction/fs/file.cc` 已在 ShaoFS data syscall dispatch 前调用 `shaofs_app_quota_wait()`，覆盖 `read/readv/pread/preadv/write/writev/pwrite/pwritev/pwritev2`。command cost 当前为 `ceil(bytes / 4096)`。
+- App quota 支持 `hard_cap` 和 `elastic`。elastic 模式把 `storage_app_quota_iops/bytes` 解释为当前 runtime 内 active apps 的共享总 capacity，并在 app 低需求或退出后把空闲份额转给其他 active app。
+- 热路径优化采用 `app_quota_local_entries[NCPU][kAppQuotaMaxApps]`，按 Caladan `curr_cpu` 和 PID 缓存预扣 token。不要改用 C++ `thread_local`。
+- 关键实验结果：
+  - hard-cap 精度：500 IOPS cap 实测 `500.162 IOPS`，2000 IOPS cap 实测 `1999.883 IOPS`；16MiB/s 与 64MiB/s byte cap 误差均小于 `0.4%`。
+  - work-conserving：8000 IOPS elastic 下，short app 退出后 long app 从约 `4.14K IOPS` 恢复到约 `7.90K IOPS`。
+  - overhead：3 盘 4 app random-read 下，local token cache 后 app quota 达 `1,676,936 IOPS`，为 quota off 的 `99.44%`。
+  - 3 盘 saturation：4 app + elastic quota 达到单 app 3 盘 reference 的 `99.02%`，fairness `max/min` 从 `1.035561` 改善到 `1.008508`。
+  - burst：8000 IOPS elastic 下，steady app 单独约 `7997.6 IOPS`；3 个 burst app 加入后进入约 4-way share；burst 退出后 late recovery 约 `7997.9 IOPS`。
+- 正式报告为 `reports/quota_report_1_hardcap_accuracy.md` 到 `reports/quota_report_6_burst_response.md`；原始 artifact 在 `reports/quota_suite_20260608_085254/`、`reports/quota_burst_20260608_095541/`、`reports/multiapp_3disk_saturation_20260608_075536/`。
+- 最后一次 burst 实验执行过三盘 mkfs。若要复跑 3 盘 128GiB saturation，必须重新准备大文件数据集；不要假设 `reports/quota_report_5_3disk_saturation.md` 的数据集仍在盘上。

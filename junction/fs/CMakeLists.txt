@@ -40,6 +40,7 @@ add_library(fs
   stdiofile.cc
 
   shaofs/fs.cc
+  shaofs/app_quota.cc
   shaofs/group.cc
   shaofs/storage_volume.cc
   shaofs/blockCache.cc

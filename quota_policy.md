@@ -11,10 +11,11 @@ Last updated: 2026-06-08
 3. 默认 `storage_quota_mode = elastic`，保留 adaptive refill 和 global pool borrow，用于低负载下充分使用空闲硬件能力。
 4. `storage_quota_mode = hard_cap` 会禁止 global pool borrow，并在 iokernel refill 阶段把每个 task 的周期额度限制到 `storage_quota_iops` / `storage_quota_bytes` 配置值。
 5. 单 task 实验显示 hard_cap 可以把 throughput / IOPS 稳定限制到目标附近，且默认 elastic 模式相对 quota disabled 没有可观性能退化。
-6. 当前硬件默认容量已按单块 Samsung PM9A3 的实测值校准；由于现有 bucket 不区分读写，默认使用写侧保守值。
+6. 当前硬件默认容量以单块 Samsung PM9A3 的实测值作为 per-device 基准；runtime 完成 SPDK attach 后会按实际 attach 的 NVMe controller 数量动态放大默认 limit。由于现有 bucket 不区分读写，per-device 基准使用写侧保守值。
 7. 当前机制是 IO rate limiter，不是 outstanding command / hardware queue occupancy limiter。
 8. 当前 `storage_quota_iops` 更准确地说是 command-rate quota：它限制单位时间内通过 quota admission 的 IO 操作数；它不是 completion-path 上 acquire/release 的 in-flight command quota。
 9. 当前大多数同步标量 storage 路径一次 admission 对应一次 SPDK command；但 `storage_read_aligned_batch()` 是一个重要例外，它一次 admission 可能提交多个 SPDK read command。
+10. 已新增 ShaoFS app-level quota：`storage_app_quota_*` 作用于同一个 `junction_run` 容器内的 Junction child process，key 为 Junction PID；原 `storage_quota_*` 仍表示 Caladan runtime 级外层 quota。
 
 ## 1. 代码位置
 
@@ -56,13 +57,60 @@ Last updated: 2026-06-08
 
 它当前仍没有完整实现：
 
-1. 显式 per-application SLA API。
+1. 完整 per-application SLA API；当前只有 ShaoFS `storage_app_quota_*` 基础实现。
 2. 基于事件的精确唤醒。
 3. 多 task 场景下的完整公平性实验验证。
 4. 跨 runtime 的优先级隔离与突发流量评估。
 5. 读写独立 quota bucket。
 6. completion-path 上的 in-flight command quota。
 7. 对 batch API 按真实 SPDK command 数计费。
+
+## 2.1 ShaoFS Per-App Quota
+
+新增 app-level quota 的目标是解决单个 `junction_run` runtime 内多个 Junction 应用共享同一 Caladan runtime quota 的问题。新机制位于 ShaoFS syscall dispatch 层：
+
+- `junction/fs/file.cc` 在 ShaoFS regular-file `read/readv/pread/preadv/write/writev/pwrite/pwritev` 分支调用 admission。
+- `junction/fs/shaofs/app_quota.cc` 维护固定大小 PID 表，使用 `myproc().get_pid()` 作为 app key。
+- `storage_app_quota_*` 配置由 Caladan runtime parser 解析，并通过 `runtime/storage.h` getter 暴露给 ShaoFS。
+
+配置语义：
+
+```conf
+storage_app_quota_enabled true
+storage_app_quota_mode hard_cap|elastic
+storage_app_quota_refill_us 100000
+storage_app_quota_iops <rate>
+storage_app_quota_bytes <rate>
+```
+
+- `hard_cap`
+  - `storage_app_quota_iops` / `storage_app_quota_bytes` 表示每个 app 的独立上限。
+  - 4 个 app 配置 `storage_app_quota_iops=2000` 时，aggregate 目标约为 `4 * 2000 = 8000 IOPS`。
+
+- `elastic`
+  - `storage_app_quota_iops` / `storage_app_quota_bytes` 表示同一 runtime 内所有 app 的共享总容量。
+  - 每个 refill 周期先按活跃 app 数平均分配；如果 app 在上一周期没有用完份额，下一周期会把其未用份额转给高需求 app。
+  - app 退出或空闲若干周期后不再参与 active count，剩余 app 在下一个 refill 周期获得更大份额。
+
+默认容量：
+
+- 如果没有显式设置 `storage_app_quota_iops` / `storage_app_quota_bytes`，runtime 完成 SPDK attach 后同样按 `attached_device_count` 动态放大默认值。
+- 例如 attach 3 块 PM9A3 时，默认 app quota 总容量为 `3 * 368000 = 1104000 IOPS` 和 `3 * 1506803712 = 4520411136 B/s`。
+
+热路径实现：
+
+- app quota 全局表仍按 Junction PID 维护真实 token bucket。
+- 为避免 4KB 高 IOPS 场景下每次 syscall 都竞争全局 spinlock，当前实现会在每个 Caladan core 上维护一个按 PID 划分的小型 local token cache。
+- local token 是从全局 app bucket 预扣出来的，不是额外发放，因此不会突破 hard_cap 或 elastic 总容量。
+- local token 到下一个 refill 周期过期；再次进入全局路径时会把该 core/PID 的未上报 demand 合并回全局 app demand。
+- 不能使用 C++ `thread_local` 实现该 cache，因为 Junction/Caladan 的 uthread/runtime TLS 语义和普通 pthread 程序不同；当前实现显式按 `k->curr_cpu` 索引。
+
+边界：
+
+- app-level quota 只覆盖 ShaoFS regular-file user data IO，不覆盖 metadata IO、journal IO、BlockCache 后台 writeback。
+- 它仍是 rate limiter，不是 in-flight command quota。
+- 当前不区分读写，仍使用共享 command-rate bucket 和 byte-rate bucket。
+- 当前 command cost 按 `ceil(user_io_bytes / 4096)` 计算，比原 runtime `storage_quota_admit()` 对大 IO 更接近实际 4KB block command 压力；实际 SPDK vector/batch command 数仍可能不同。
 
 ## 3. 策略常量
 
@@ -107,10 +155,10 @@ Last updated: 2026-06-08
 - `REFILL_TIME = 0.1`
   - iokernel quota refill 的逻辑周期，当前为 100 ms。
 - `HARDWARE_IOPS`
-  - 配置中的硬件 IOPS 上限，当前为 `368000`。
+  - 单块 PM9A3 的硬件 IOPS 基准，当前为 `368000`。
   - 这是单块 Samsung PM9A3 4KB 随机写实测 IOPS，作为共享读写 bucket 的保守默认值。
 - `HARDWARE_BW`
-  - 配置中的硬件带宽上限，当前为 `1506803712 B/s`，约 `1437 MiB/s`。
+  - 单块 PM9A3 的硬件带宽基准，当前为 `1506803712 B/s`，约 `1437 MiB/s`。
   - 这是单块 Samsung PM9A3 4KB 随机写实测带宽，作为共享读写 bucket 的保守默认值。
 - `SHAOFS_PM9A3_READ_*`
   - 记录单块 Samsung PM9A3 4KB 随机读实测上限：`584000 IOPS`，`2279 MiB/s`。
@@ -118,6 +166,15 @@ Last updated: 2026-06-08
   - 记录单块 Samsung PM9A3 4KB 随机写实测上限：`368000 IOPS`，`1437 MiB/s`。
 - `GLOBALPOOL_RATIO = 0.2`
   - 理论上预留 20% 给 global pool / 弹性空间。
+
+动态盘数规则：
+
+- runtime 初始化共享 `QuotaInfo` 时，先使用单盘基准值。
+- `storage_init()` 完成 SPDK probe/attach 后调用 `storage_quota_update_storage_capacity(storage_dev_count())`。
+- 若配置文件没有显式设置 `storage_quota_iops`，则默认 IOPS limit 更新为 `HARDWARE_IOPS * attached_device_count`。
+- 若配置文件没有显式设置 `storage_quota_bytes`，则默认 byte-rate limit 更新为 `HARDWARE_BW * attached_device_count`。
+- `QuotaInfo.hardware_iops_cap` / `QuotaInfo.hardware_bytes_cap` 记录当前 runtime 对应的动态硬件预算，iokernel elastic refill 和 global pool 计算使用这些值，而不是固定单盘宏。
+- 显式写入的 `storage_quota_iops` / `storage_quota_bytes` 不会被盘数自动放大；这保证 hard_cap 实验的用户指定 limit 语义稳定。
 - `TOTAL_*_ALLOCABLE`
   - iokernel 正常分配阶段使用的可分配资源，等于硬件能力的 80% 乘以周期长度。
   - 在当前 PM9A3 写侧保守值下，约等价于 `294400 commands/s` 和 `1149.6 MiB/s` 的非 global-pool 分配能力。
@@ -416,6 +473,7 @@ cfg_storage_quota_iops = HARDWARE_IOPS; // 368000
 当前作用：
 
 - runtime 初始化 `QuotaInfo` 时，用它计算初始周期的 IOPS quota。
+- storage attach 完成后，如果配置文件没有显式设置该项，runtime 会按 attach 的 NVMe controller 数量把它更新为 `HARDWARE_IOPS * dev_count`。
 - elastic 模式下，runtime 从 global pool borrow 时，用它计算保留水位。
 - hard_cap 模式下，runtime 将其换算为 `QuotaInfo.iops_cap`，iokernel 每个 refill 周期最多按该值发放 IOPS token。
 
@@ -430,6 +488,7 @@ cfg_storage_quota_bytes = HARDWARE_BW; // 1506803712 B/s
 当前作用：
 
 - runtime 初始化 `QuotaInfo` 时，用它计算初始周期的 bytes quota。
+- storage attach 完成后，如果配置文件没有显式设置该项，runtime 会按 attach 的 NVMe controller 数量把它更新为 `HARDWARE_BW * dev_count`。
 - elastic 模式下，runtime 从 global pool borrow 时，用它计算保留水位。
 - hard_cap 模式下，runtime 将其换算为 `QuotaInfo.bytes_cap`，iokernel 每个 refill 周期最多按该值发放 byte token。
 
@@ -565,6 +624,53 @@ q->bytes_cap = bytes_quota;
 9. 设置 epoch 和 wake_epoch 为 1。
 
 注意：这里使用 `QUOTA_DEFAULT_REFILL_US`，不是 `cfg_storage_quota_refill_us`。
+
+### 7.1.1 按 attach 盘数更新默认硬件容量
+
+函数：
+
+```c
+void storage_quota_update_storage_capacity(unsigned int dev_count)
+```
+
+调用位置：
+
+```c
+lib/caladan/runtime/storage.c
+```
+
+调用时机：
+
+- `storage_quota_init_runtime()` 早于 SPDK attach，因此它只能使用单盘默认值。
+- `storage_init()` 完成 `spdk_nvme_probe()` 后，runtime 已经知道 `storage_attached_dev_count`。
+- 此时调用 `storage_quota_update_storage_capacity(storage_attached_dev_count)`，把默认硬件预算调整为实际盘数。
+
+更新规则：
+
+1. 若 `dev_count == 0`，按 1 处理。
+2. 动态硬件预算：
+
+```c
+hardware_iops  = HARDWARE_IOPS * dev_count;
+hardware_bytes = HARDWARE_BW   * dev_count;
+```
+
+3. 若配置文件没有显式设置 `storage_quota_iops`，则同步更新 `cfg_storage_quota_iops = hardware_iops`。
+4. 若配置文件没有显式设置 `storage_quota_bytes`，则同步更新 `cfg_storage_quota_bytes = hardware_bytes`。
+5. 无论配置项是否显式设置，`QuotaInfo.hardware_iops_cap` / `QuotaInfo.hardware_bytes_cap` 都记录按盘数缩放后的硬件总预算。
+6. 重新写入 shared bucket、epoch 和 wake_epoch，让 runtime local token cache 能看到新容量。
+
+典型日志：
+
+```text
+storage quota capacity: devs=3 hardware_iops=1104000 hardware_bytes=4520411136 configured_iops=1104000 default configured_bytes=4520411136 default
+```
+
+显式 hard_cap 配置不会被覆盖：
+
+```text
+storage quota capacity: devs=3 hardware_iops=1104000 hardware_bytes=4520411136 configured_iops=2000 explicit configured_bytes=1073741824 explicit
+```
 
 ### 7.2 Demand accounting
 
