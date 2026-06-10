@@ -80,11 +80,19 @@ Status<void *> File::MMap(void *addr, size_t length, int prot, int flags,
     return MakeError(EEXIST);
   }
 
-  ssize_t bytes = file_read(ino_->get_inum(), static_cast<char *>(*mapped), off,
-                            length);
+  ssize_t bytes =
+      file_read_mmap_fast(ino_->get_inum(), static_cast<char *>(*mapped), off,
+                          length);
+  if (bytes < 0) {
+    bytes = file_read(ino_->get_inum(), static_cast<char *>(*mapped), off,
+                      length);
+  }
   if (bytes < 0) {
     KernelMUnmap(*mapped, length);
     return MakeError(EIO);
+  }
+  if (static_cast<size_t>(bytes) < length) {
+    std::memset(static_cast<char *>(*mapped) + bytes, 0, length - bytes);
   }
 
   Status<void> protected_map = KernelMProtect(*mapped, length, prot);

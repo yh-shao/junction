@@ -24,6 +24,9 @@ static inline bool user_dma_request_ok(const void* buf, off_t offset, size_t len
 }
 
 static constexpr size_t kFileBatchCopyMin = 64 * 1024;
+static constexpr size_t kMMapFastReadMin = 64 * 1024;
+static constexpr size_t kMMapFastMaxExtents = 256;
+static constexpr size_t kMMapCacheSampleMax = 16;
 
 static inline size_t file_cache_batch_limit()
 {
@@ -449,6 +452,183 @@ ssize_t file_read(int inum, char* buf, off_t offset, size_t len)
 {
     if (len >= kFileBatchCopyMin) return file_read_batch(inum, buf, offset, len);
     return file_read_blockwise(inum, buf, offset, len);
+}
+
+struct MMapReadPlan {
+    uint64_t logical_start;
+    uint64_t logical_end;
+    uint64_t cursor;
+    char* buf;
+    bool failed;
+};
+
+struct MMapExtentList {
+    uint64_t logical_start;
+    uint64_t logical_end;
+    iExtent extents[kMMapFastMaxExtents];
+    size_t count;
+    bool overflow;
+};
+
+static bool collect_mmap_extent_cb(const iExtent& ext, void* arg)
+{
+    MMapExtentList* list = static_cast<MMapExtentList*>(arg);
+    if (ext.block_count == 0) return true;
+
+    uint64_t ext_start = ext.logical_start;
+    uint64_t ext_end = ext.logical_start + ext.block_count;
+    if (ext_end <= list->logical_start || ext_start >= list->logical_end) return true;
+
+    if (list->count == kMMapFastMaxExtents)
+    {
+        list->overflow = true;
+        return false;
+    }
+
+    list->extents[list->count++] = ext;
+    return true;
+}
+
+static bool mmap_range_likely_hot_in_cache(const MMapExtentList& list)
+{
+    uint64_t total_blocks = list.logical_end - list.logical_start;
+    if (total_blocks == 0) return false;
+
+    uint64_t step = std::max<uint64_t>(1, total_blocks / kMMapCacheSampleMax);
+    size_t samples = 0;
+    size_t cached = 0;
+
+    for (uint64_t logical = list.logical_start;
+         logical < list.logical_end && samples < kMMapCacheSampleMax;
+         logical += step)
+    {
+        samples++;
+        for (size_t i = 0; i < list.count; i++)
+        {
+            const iExtent& ext = list.extents[i];
+            if (!block_in_extent(logical, ext)) continue;
+            if (bc_is_cached_valid(ext.physical_start + (logical - ext.logical_start)))
+                cached++;
+            break;
+        }
+    }
+
+    return samples > 0 && cached * 2 >= samples;
+}
+
+static bool read_mmap_blocks(char* dst, BlockID phys_blk, uint64_t block_count)
+{
+    uint64_t done = 0;
+    while (done < block_count)
+    {
+        uint32_t nr = block_count - done > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(block_count - done);
+        if (shaofs_storage_read(dst + done * BLOCK_SIZE, phys_blk + done, nr) != 0) return false;
+        done += nr;
+    }
+    return true;
+}
+
+static bool read_mmap_extents(MMapReadPlan* plan, const MMapExtentList& list)
+{
+    for (size_t i = 0; i < list.count; i++)
+    {
+        const iExtent& ext = list.extents[i];
+        uint64_t ext_start = ext.logical_start;
+        uint64_t ext_end = ext.logical_start + ext.block_count;
+        uint64_t read_start = std::max(ext_start, plan->logical_start);
+        uint64_t read_end = std::min(ext_end, plan->logical_end);
+
+        if (read_start > plan->cursor)
+        {
+            uint64_t hole_blocks = read_start - plan->cursor;
+            memset(plan->buf + (plan->cursor - plan->logical_start) * BLOCK_SIZE, 0,
+                   hole_blocks * BLOCK_SIZE);
+        }
+
+        if (read_start < plan->cursor) read_start = plan->cursor;
+        if (read_start < read_end)
+        {
+            uint64_t dst_blocks = read_start - plan->logical_start;
+            uint64_t ext_offset = read_start - ext.logical_start;
+            uint64_t blocks = read_end - read_start;
+            if (!read_mmap_blocks(plan->buf + dst_blocks * BLOCK_SIZE,
+                                  ext.physical_start + ext_offset, blocks))
+            {
+                plan->failed = true;
+                return false;
+            }
+        }
+
+        plan->cursor = std::max(plan->cursor, read_end);
+        if (plan->cursor >= plan->logical_end) return true;
+    }
+
+    if (plan->cursor < plan->logical_end)
+        memset(plan->buf + (plan->cursor - plan->logical_start) * BLOCK_SIZE, 0,
+               (plan->logical_end - plan->cursor) * BLOCK_SIZE);
+    return true;
+}
+
+ssize_t file_read_mmap_fast(int inum, char* buf, off_t offset, size_t len)
+{
+    if (len == 0) return 0;
+    if (offset < 0) return -EINVAL;
+    if (len < kMMapFastReadMin) return -EAGAIN;
+    if ((static_cast<uint64_t>(offset) & (BLOCK_SIZE - 1)) != 0 ||
+        (reinterpret_cast<uintptr_t>(buf) & (BLOCK_SIZE - 1)) != 0)
+        return -EINVAL;
+
+    InodeHandle ih = ic_get_inode(inum);
+    if (unlikely(!ih)) return -ENOENT;
+
+    RuntimeFSBaseGuard g;
+
+    uint64_t bytes_to_read = 0;
+    MMapReadPlan plan = {};
+    bool has_plan = false;
+    {
+        auto read_acc = ih.read_access();
+        if (!read_acc->used) return 0;
+        if (static_cast<uint64_t>(offset) >= read_acc->file_size) return 0;
+        if (atomic_read(&ih.get_entry()->data.has_dirty_data_cache)) return -EAGAIN;
+
+        uint64_t request_len = len;
+        uint64_t file_remaining = read_acc->file_size - static_cast<uint64_t>(offset);
+        bytes_to_read = MIN(request_len, file_remaining);
+        uint64_t aligned_bytes = bytes_to_read & ~(static_cast<uint64_t>(BLOCK_SIZE) - 1);
+        if (aligned_bytes >= kMMapFastReadMin)
+        {
+            MMapExtentList extents = {
+                .logical_start = static_cast<uint64_t>(offset) / BLOCK_SIZE,
+                .logical_end = (static_cast<uint64_t>(offset) + aligned_bytes) / BLOCK_SIZE,
+            };
+            plan.logical_start = static_cast<uint64_t>(offset) / BLOCK_SIZE;
+            plan.logical_end = (static_cast<uint64_t>(offset) + aligned_bytes) / BLOCK_SIZE;
+            plan.cursor = plan.logical_start;
+            plan.buf = buf;
+
+            bool walked = inode_for_each_extent(&(*read_acc), true, collect_mmap_extent_cb, &extents);
+            if (!walked && extents.overflow) return -EAGAIN;
+            if (!walked) return -EIO;
+            if (mmap_range_likely_hot_in_cache(extents)) return -EAGAIN;
+            if (!read_mmap_extents(&plan, extents) || plan.failed) return -EIO;
+            has_plan = true;
+        }
+    }
+
+    uint64_t aligned_bytes = bytes_to_read & ~(static_cast<uint64_t>(BLOCK_SIZE) - 1);
+    if (aligned_bytes < kMMapFastReadMin) return -EAGAIN;
+    if (!has_plan) return -EAGAIN;
+
+    if (aligned_bytes < bytes_to_read)
+    {
+        ssize_t tail = file_read_blockwise(inum, buf + aligned_bytes, offset + aligned_bytes,
+                                           bytes_to_read - aligned_bytes);
+        if (tail < 0) return tail;
+        return aligned_bytes + tail;
+    }
+
+    return aligned_bytes;
 }
 
 static bool write_cached_existing_block(MInode* inode, BlockID phys_blk, const CachedWriteOp& op, const char* log_prefix)
