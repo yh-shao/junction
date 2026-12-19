@@ -36,17 +36,16 @@ namespace {
 constexpr size_t kInitialCap = 64;
 constexpr size_t kOversizeRatio = 2;
 
-inline uint32_t ShaoFSAppQuotaCommands(size_t bytes) {
-  size_t commands = (bytes + BLOCK_SIZE - 1) / BLOCK_SIZE;
-  if (commands == 0) commands = 1;
-  if (commands > std::numeric_limits<uint32_t>::max())
-    return std::numeric_limits<uint32_t>::max();
-  return static_cast<uint32_t>(commands);
+inline int ShaoFSAppQuotaWait(size_t bytes) {
+  return shaofs_app_quota_wait(junction::myproc().get_pid(), bytes);
 }
 
-inline int ShaoFSAppQuotaWait(ShaoFSAppQuotaOp op, size_t bytes) {
-  return shaofs_app_quota_wait(junction::myproc().get_pid(), op,
-                               ShaoFSAppQuotaCommands(bytes), bytes);
+inline int ShaoFSAppQuotaWait(const iovec *iov, int iovcnt) {
+  size_t bytes = 0;
+  for (int i = 0; i < iovcnt; i++) {
+    if (__builtin_add_overflow(bytes, iov[i].iov_len, &bytes)) return -EOVERFLOW;
+  }
+  return ShaoFSAppQuotaWait(bytes);
 }
 
 }  // namespace
@@ -294,7 +293,7 @@ ssize_t usys_read(int fd, void *buf, size_t len) {
   {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     bool direct = f->get_flags() & kFlagDirect;
-    int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, len);
+    int qret = ShaoFSAppQuotaWait(len);
     if (qret != 0) return qret;
     if (direct && f->get_shaofs_direct_read_hint()->valid)
     {
@@ -323,9 +322,7 @@ ssize_t usys_readv(int fd, struct iovec *iov, int iovcnt) {
     bool direct = f->get_flags() & kFlagDirect;
     if (direct) 
     {
-      size_t quota_bytes = 0;
-      for (int i = 0; i < iovcnt; i++) quota_bytes += iov[i].iov_len;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, quota_bytes);
+      int qret = ShaoFSAppQuotaWait(iov, iovcnt);
       if (qret != 0) return qret;
       ssize_t ret = file_readv_direct(f->get_inode()->get_inum(), iov, iovcnt, f->get_off_ref());
       if (ret >= 0) f->get_off_ref() += ret;
@@ -336,7 +333,7 @@ ssize_t usys_readv(int fd, struct iovec *iov, int iovcnt) {
     for (int i = 0; i < iovcnt; i++) 
     {
       if (!iov[i].iov_len) continue;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, iov[i].iov_len);
+      int qret = ShaoFSAppQuotaWait(iov[i].iov_len);
       if (qret != 0) return total ? total : qret;
       ssize_t ret = my_read(f->get_inode()->get_inum(), iov[i].iov_base, &f->get_off_ref(), iov[i].iov_len, false);
       if (ret < 0) return total ? total : ret;
@@ -365,7 +362,7 @@ ssize_t usys_write(int fd, const void *buf, size_t len) {
     file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
     bool append = f->get_flags() & O_APPEND;
     if (append && direct) f->get_off_ref() = my_lseek(inum, 0, SEEK_END, 0);
-    int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_WRITE, len);
+    int qret = ShaoFSAppQuotaWait(len);
     if (qret != 0) return qret;
     return my_write(inum, buf, &f->get_off_ref(), len, direct, append);
   }
@@ -384,7 +381,7 @@ ssize_t usys_pread64(int fd, void *buf, size_t len, off_t offset) {
   {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     bool direct = f->get_flags() & kFlagDirect;
-    int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, len);
+    int qret = ShaoFSAppQuotaWait(len);
     if (qret != 0) return qret;
     if (direct && f->get_shaofs_direct_read_hint()->valid) return file_read_direct_hint(f->get_shaofs_direct_read_hint(), (char*)buf, offset, len);
     return my_read(f->get_inode()->get_inum(), buf, &offset, len, direct);
@@ -406,9 +403,7 @@ ssize_t usys_preadv(int fd, struct iovec *iov, int iovcnt, off_t offset) {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     bool direct = f->get_flags() & kFlagDirect;
     if (direct) {
-      size_t quota_bytes = 0;
-      for (int i = 0; i < iovcnt; i++) quota_bytes += iov[i].iov_len;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, quota_bytes);
+      int qret = ShaoFSAppQuotaWait(iov, iovcnt);
       if (qret != 0) return qret;
       return file_readv_direct(f->get_inode()->get_inum(), iov, iovcnt, offset);
     }
@@ -417,7 +412,7 @@ ssize_t usys_preadv(int fd, struct iovec *iov, int iovcnt, off_t offset) {
     off_t cursor = offset;
     for (int i = 0; i < iovcnt; i++) {
       if (!iov[i].iov_len) continue;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_READ, iov[i].iov_len);
+      int qret = ShaoFSAppQuotaWait(iov[i].iov_len);
       if (qret != 0) return total ? total : qret;
       ssize_t ret = my_read(f->get_inode()->get_inum(), iov[i].iov_base,
                             &cursor, iov[i].iov_len, false);
@@ -672,7 +667,7 @@ ssize_t usys_writev(int fd, const iovec *iov, int iovcnt) {
       if (!iov[i].iov_len) continue;
       if (append && direct)
         f->get_off_ref() = my_lseek(f->get_inode()->get_inum(), 0, SEEK_END, 0);
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_WRITE, iov[i].iov_len);
+      int qret = ShaoFSAppQuotaWait(iov[i].iov_len);
       if (qret != 0) return total ? total : qret;
       ssize_t ret = my_write(f->get_inode()->get_inum(), iov[i].iov_base,
                              &f->get_off_ref(), iov[i].iov_len, direct,
@@ -704,7 +699,7 @@ ssize_t usys_pwritev(int fd, const iovec *iov, int iovcnt, off_t offset) {
     file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
     for (int i = 0; i < iovcnt; i++) {
       if (!iov[i].iov_len) continue;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_WRITE, iov[i].iov_len);
+      int qret = ShaoFSAppQuotaWait(iov[i].iov_len);
       if (qret != 0) return total ? total : qret;
       ssize_t ret = my_write(f->get_inode()->get_inum(), iov[i].iov_base,
                              &cursor, iov[i].iov_len, direct, false);
@@ -737,7 +732,7 @@ ssize_t usys_pwritev2(int fd, const iovec *iov, int iovcnt, off_t offset,
     file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
     for (int i = 0; i < iovcnt; i++) {
       if (!iov[i].iov_len) continue;
-      int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_WRITE, iov[i].iov_len);
+      int qret = ShaoFSAppQuotaWait(iov[i].iov_len);
       if (qret != 0) return total ? total : qret;
       ssize_t ret = my_write(f->get_inode()->get_inum(), iov[i].iov_base,
                              &cursor, iov[i].iov_len, direct, false);
@@ -763,7 +758,7 @@ ssize_t usys_pwrite64(int fd, const void *buf, size_t len, off_t offset) {
     if (f->get_type() == FileType::kDirectory) return -EISDIR;
     bool direct = f->get_flags() & kFlagDirect;
     file_clear_direct_read_hint(f->get_shaofs_direct_read_hint());
-    int qret = ShaoFSAppQuotaWait(SHAOFS_APP_QUOTA_WRITE, len);
+    int qret = ShaoFSAppQuotaWait(len);
     if (qret != 0) return qret;
     return my_write(f->get_inode()->get_inum(), buf, &offset, len, direct, false);
   }

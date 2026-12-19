@@ -28,6 +28,7 @@ extern "C" {
 #include "junction/kernel/ksys.h"
 #include "junction/kernel/mm.h"
 #include "junction/kernel/proc.h"
+#include "junction/fs/shaofs/app_quota.h"
 #include "junction/kernel/usys.h"
 #include "junction/limits.h"
 #include "junction/snapshot/snapshot.h"
@@ -283,6 +284,8 @@ void Process::ProcessFinish() {
     syscall_exit(xstate_);
     std::unreachable();
   }
+
+  shaofs_app_quota_on_proc_exit(get_pid());
 
   // Close all file descriptors since ftbl destructor is not called until
   // process is reaped, but a parent might be blocked on the other end of a

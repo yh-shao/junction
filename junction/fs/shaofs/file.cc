@@ -74,6 +74,11 @@ static inline CachedWriteDirtyMode cached_write_dirty_mode(const MInode* inode, 
     return prefer_data_writeback && inode->type == REGULAR ? CachedWriteDirtyMode::kDataWriteback : CachedWriteDirtyMode::kNormal;
 }
 
+static inline bool cached_write_is_regular_full_block(const MInode* inode, const CachedWriteOp& op)
+{
+    return inode->type == REGULAR && op.block_offset == 0 && op.len == BLOCK_SIZE;
+}
+
 static inline void register_directory_data_block(const MInode* inode, BlockID phys_blk)
 {
     if (inode->type == DIRECTORY) journal_register_metadata_block(phys_blk);
@@ -256,6 +261,7 @@ void final_flush()
 
     RuntimeFSBaseGuard g;
     flush_all_dirty_state(true);
+    dsa_dump_stats();
     journal_mark_clean();
 }
 
@@ -631,9 +637,9 @@ ssize_t file_read_mmap_fast(int inum, char* buf, off_t offset, size_t len)
     return aligned_bytes;
 }
 
-static bool write_cached_existing_block(MInode* inode, BlockID phys_blk, const CachedWriteOp& op, const char* log_prefix)
+static bool write_cached_existing_block(MInode* inode, BlockID phys_blk, const CachedWriteOp& op, bool fetch_on_miss, const char* log_prefix)
 {
-    BlockHandle bh = bc_get_handle(phys_blk);
+    BlockHandle bh = bc_get_handle(phys_blk, fetch_on_miss);
     if (unlikely(!bh))
     {
         log_err("[%s] Failed to get cache handle for physical block %lu", log_prefix, phys_blk);
@@ -642,6 +648,20 @@ static bool write_cached_existing_block(MInode* inode, BlockID phys_blk, const C
 
     copy_to_cached_block(inode, bh, op);
     return true;
+}
+
+static bool write_cached_existing_full_block_locked(MInode* inode, BlockID phys_blk, const CachedWriteOp& op, const char* log_prefix)
+{
+    if (!cached_write_is_regular_full_block(inode, op)) return false;
+
+    CachedWriteOp mapped_op = op;
+    mapped_op.mark_valid = true;
+    mapped_op.dirty_mode = CachedWriteDirtyMode::kDataWriteback;
+
+    if (write_cached_existing_block(inode, phys_blk, mapped_op, false, log_prefix))
+        return true;
+
+    return write_uncached_regular_block(inode, phys_blk, false, mapped_op, log_prefix);
 }
 
 static bool write_cached_allocated_block_locked(MInode* inode,
@@ -712,6 +732,7 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
         uint64_t copy_len = MIN(BLOCK_SIZE - blk_offset, len - bytes_written);
 
         bool fast_path_success = false;
+        bool use_locked_full_block_overwrite = false;
 
         // 判断能否走 Fast Path
         {
@@ -724,22 +745,31 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
 
             if (current_offset + copy_len <= read_acc->file_size)  // 只有当写入范围完全在现有 file_size 内部时，才尝试 Fast Path
             {
-                BlockID phys_blk = inode_bmap_locked(const_cast<MInode*>(&(*read_acc)), logical_blk, false, nullptr);
-                if (phys_blk != INVALID_BLOCK_ID)  // 如果 phys_blk 有效，说明不是稀疏文件空洞，可以走 Fast Path
+                bool full_block_overwrite = read_acc->type == REGULAR && blk_offset == 0 && copy_len == BLOCK_SIZE;
+                if (full_block_overwrite)
                 {
-                    CachedWriteOp op = {
-                        .block_offset = blk_offset,
-                        .src = buf + bytes_written,
-                        .len = copy_len,
-                        .file_offset = current_offset,
-                        .zero_full_block = false,
-                        .mark_valid = false,
-                        .dirty_mode = CachedWriteDirtyMode::kNormal,
-                    };
-                    if (write_cached_existing_block(const_cast<MInode*>(&(*read_acc)), phys_blk, op, "file_write"))
+                    use_locked_full_block_overwrite = true;
+                }
+                else
+                {
+                    BlockID phys_blk = inode_bmap_locked(const_cast<MInode*>(&(*read_acc)), logical_blk, false, nullptr);
+                    if (phys_blk != INVALID_BLOCK_ID)  // 如果 phys_blk 有效，说明不是稀疏文件空洞，可以走 Fast Path
                     {
-                        bytes_written += copy_len;
-                        fast_path_success = true;
+                        CachedWriteOp op = {
+                            .block_offset = blk_offset,
+                            .src = buf + bytes_written,
+                            .len = copy_len,
+                            .file_offset = current_offset,
+                            .zero_full_block = false,
+                            .mark_valid = false,
+                            .dirty_mode = CachedWriteDirtyMode::kNormal,
+                        };
+
+                        if (write_cached_existing_block(const_cast<MInode*>(&(*read_acc)), phys_blk, op, true, "file_write"))
+                        {
+                            bytes_written += copy_len;
+                            fast_path_success = true;
+                        }
                     }
                 }
             }
@@ -764,8 +794,24 @@ static ssize_t file_write_blockwise(int inum, const char* buf, off_t offset, siz
                 .mark_valid = true,
                 .dirty_mode = CachedWriteDirtyMode::kNormal,
             };
-            if (!write_cached_allocated_block_locked(&*write_acc, logical_blk, op, true, "file_write")) break;
-            write_acc.mark_dirty();
+            bool wrote_existing_full_block = false;
+            if (use_locked_full_block_overwrite &&
+                current_offset + copy_len <= write_acc->file_size &&
+                cached_write_is_regular_full_block(&*write_acc, op))
+            {
+                BlockID phys_blk = inode_bmap_locked(&*write_acc, logical_blk, false, nullptr);
+                if (phys_blk != INVALID_BLOCK_ID)
+                {
+                    if (!write_cached_existing_full_block_locked(&*write_acc, phys_blk, op, "file_write")) break;
+                    wrote_existing_full_block = true;
+                }
+            }
+
+            if (!wrote_existing_full_block)
+            {
+                if (!write_cached_allocated_block_locked(&*write_acc, logical_blk, op, true, "file_write")) break;
+                write_acc.mark_dirty();
+            }
         } // inode 写锁释放
 
         bytes_written += copy_len;
